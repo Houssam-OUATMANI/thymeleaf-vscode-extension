@@ -2,16 +2,42 @@
 
 All notable changes to this project are documented in this file.
 
-## [Unreleased]
-
-### Improved
-
-- Use Java Language Server inferred types for local variables declared with `var`, preserving concrete generic arguments in Thymeleaf model diagnostics and completions.
-- Highlight the complete Java controller view name when navigating to its Thymeleaf template.
+## [2.0.0] - 2026-11-22
 
 ### Added
 
+- **First-class HTMX Integration:**
+  - Full recognition of HTMX attributes (`hx-get`, `hx-post`, `hx-put`, `hx-delete`, `hx-patch`, `hx-target`, `hx-swap`, `hx-trigger`, `hx-push-url`, etc.) and `data-hx-*` equivalents without false-positive attribute warnings.
+  - TextMate syntax highlighting for `hx-*` and `data-hx-*` attributes in HTML templates.
+  - Rich autocompletion for HTMX attributes and attribute values (e.g. `hx-swap` modes such as `innerHTML`, `outerHTML`, `beforebegin`, etc., and `hx-target` CSS selectors).
+  - Clean Spring route completion inside `hx-get|hx-post|...` proposing raw route paths without unwanted `@{...}` wrapping and without duplicate slashes.
+  - Official hover documentation on all HTMX attributes displaying description and syntax.
+- **SpEL `T(...)` Static Type and Enum Resolution:**
+  - Java enum indexing: constants (e.g. `Status.ACTIVE`), standard enum methods (`name()`, `ordinal()`, `values()`), and custom methods.
+  - Resolve `${T(com.example.Status).ACTIVE}` and chained method invocations in SpEL expressions without false diagnostics.
+  - Autocompletion for Java classes inside `${T(...)}` and enum constants/methods after `${T(Class).}`.
+  - Go to Definition and Hover on class names inside `T(...)` and on static/enum members.
+- **Quick Fix: "Add property to Java class":**
+  - When `unknown-model-property` is reported on a workspace Java class, offer a Quick Fix LSP action to declare the field and its getters/setters (or just the field when using Lombok `@Data` or `@Getter`).
+- **Fragment Extraction Parameter Auto-detection:**
+  - Automatically detect variables used in the selected HTML snippet when running "Extract Fragment", generating parameterized fragments `th:fragment="name(user, title)"` and parameterized call sites `th:replace="~{::name(user=${user}, title=${title})}"`.
+- **Configurable Extension Settings:**
+  - `thymeleaf.codeLens.enabled`: Toggle CodeLens annotations above controllers and templates.
+  - `thymeleaf.gutterIcons.enabled`: Toggle editor margin gutter icons with live re-rendering on configuration change.
+  - `thymeleaf.validation.missingRoutes`: Configure validation severity (`warning`, `error`, `ignore`) for unresolved Spring controller routes in `@{...}` links.
+- **Performance & Cache Optimization:**
+  - File-level `mtimeMs` caching in `ProjectIndex` preventing redundant disk reads.
+  - Parallel directory traversal (`Promise.all`) speeding up multi-level workspace indexing.
+  - Cross-platform `clean` build script for artifact purging before bundling.
 - Complete indexed Spring routes and the official `redirect:` and `forward:` navigation prefixes in Java controller view strings.
+
+### Improved
+
+- Fragment parameter definitions with default values and whitespace (e.g. `th:fragment="frag ( a , b = 'default' )"`) are now correctly parsed and scoped.
+- Support JavaBeans property syntax on SpEL execution objects (e.g. `#authentication.name`, `#fields.errors('field')`).
+- Add `missing-selection-target` diagnostic when orphan selection expressions `*{...}` are used without an enclosing `th:object`.
+- Use Java Language Server inferred types for local variables declared with `var`, preserving concrete generic arguments in Thymeleaf model diagnostics and completions.
+- Highlight the complete Java controller view name when navigating to its Thymeleaf template.
 
 ## [1.1.0] - 2026-11-03
 

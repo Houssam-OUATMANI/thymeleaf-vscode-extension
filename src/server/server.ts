@@ -90,7 +90,7 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
     },
     serverInfo: {
       name: "Thymeleaf Language Server",
-      version: "1.1.0"
+      version: "2.0.0"
     }
   };
 });

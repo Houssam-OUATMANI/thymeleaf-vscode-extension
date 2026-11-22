@@ -76,12 +76,12 @@ Find common mistakes as you edit and apply a suggested correction without interr
 
 ### Completion that understands your application
 
-- **HTML and Thymeleaf:** standard HTML global and element-specific attributes, Thymeleaf attributes, and their HTML5 `data-th-*` equivalents.
-- **Expressions:** model variables, Java properties and no-argument methods, selection expressions, loop variables, fragment parameters, and Thymeleaf utility objects.
-- **Java types:** fields, getters, record components, collection element properties, and methods inherited from indexed classes and interfaces.
+- **HTML, Thymeleaf, and HTMX:** standard HTML global and element-specific attributes, Thymeleaf attributes, their HTML5 `data-th-*` equivalents, and first-class HTMX attributes (`hx-*`, `data-hx-*`) with swap mode and target completion.
+- **Expressions:** model variables, Java properties and no-argument methods, static type/enum expressions via SpEL `T(...)`, selection expressions, loop variables, fragment parameters, and Thymeleaf utility objects.
+- **Java types:** fields, getters, record components, enum constants, collection element properties, and methods inherited from indexed classes and interfaces.
 - **Spring Beans:** complete bean references such as `@orderService` and their properties in SpEL expressions.
 - **Templates and fragments:** template paths, fragment names, Layout Dialect references, and fragment parameters.
-- **Spring routes:** registered controller and Spring Security paths in `@{...}` URLs and the official Spring MVC `redirect:` and `forward:` prefixes in Java view strings.
+- **Spring routes:** registered controller and Spring Security paths in `@{...}` URLs, HTMX endpoints, and the official Spring MVC `redirect:` and `forward:` prefixes in Java view strings.
 - **Messages:** message keys from Java `.properties` bundles.
 - **Spring Security:** `sec:*` and `data-sec-*` attributes, including expression and attribute-value suggestions.
 - **Editing details:** completion can start after whitespace when adding a `th:*` attribute, and partial attribute prefixes are replaced precisely.
@@ -126,14 +126,14 @@ Enabled by default, validation can report:
 - Unknown model properties when the Java type can be resolved.
 - Missing templates, fragments, and Spring routes.
 
-Quick fixes can insert missing expression braces, correct misspelled attributes, offer typo suggestions for undefined variables, and add a `@thymesVar` directive where appropriate.
+Quick fixes can insert missing expression braces, correct misspelled attributes, offer typo suggestions for undefined variables, declare missing properties in Java classes, and add a `@thymesVar` directive where appropriate.
 
 ### Refactoring and template editing
 
-- **Extract Fragment:** select markup and extract it into the current template or a new template file. The refactoring preserves the selected root element where possible and creates destination directories as needed.
+- **Extract Fragment:** select markup and extract it into the current template or a new template file. Variables used in the selection are automatically detected and converted into fragment parameters. The refactoring preserves the selected root element where possible and creates destination directories as needed.
 - **Create Template:** use the Thymeleaf command to create a template.
 - **Local-variable highlighting:** selecting a declaration or use highlights matching `th:each`, `th:with`, and fragment-parameter references.
-- **Syntax support:** Thymeleaf attributes, inline expressions, literal substitutions, Spring Security attributes, and Layout Dialect attributes receive syntax highlighting.
+- **Syntax support:** Thymeleaf attributes, inline expressions, literal substitutions, HTMX attributes, Spring Security attributes, and Layout Dialect attributes receive syntax highlighting.
 - **Snippets:** use the bundled Thymeleaf snippets in HTML files.
 
 ## Getting started
@@ -164,10 +164,13 @@ Template-side features such as Thymeleaf and HTML completion, syntax highlightin
 | Setting | Default | Description |
 | --- | --- | --- |
 | `thymeleaf.templateLocations` | `["src/main/resources/templates"]` | Template directories relative to each workspace folder. |
+| `thymeleaf.codeLens.enabled` | `true` | Enable CodeLens annotations linking Spring controllers and templates. |
+| `thymeleaf.gutterIcons.enabled` | `true` | Enable gutter icons in the editor margin linking controllers and templates. |
 | `thymeleaf.validation.unclosedExpressions` | `true` | Report malformed or unclosed Thymeleaf expressions. |
 | `thymeleaf.validation.unknownAttributes` | `true` | Report unknown Thymeleaf attributes and suggest close matches. |
 | `thymeleaf.validation.unknownModelProperties` | `true` | Check properties when the model type can be resolved from Java sources. |
 | `thymeleaf.validation.undefinedVariables` | `true` | Report variables that are not defined in the model or enclosing local scope. |
+| `thymeleaf.validation.missingRoutes` | `"warning"` | Severity for unresolved Spring routes in link URLs (`warning`, `error`, `ignore`). |
 
 ## Development
 
