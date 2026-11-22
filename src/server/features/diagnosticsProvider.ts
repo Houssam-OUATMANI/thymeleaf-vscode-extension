@@ -8,7 +8,8 @@ import {
   TextDocument,
   TextEdit
 } from "vscode-languageserver/node";
-import { THYMELEAF_ATTRIBUTES } from "../../thymeleaf/attributes";
+import { HTMX_ATTRIBUTES, THYMELEAF_ATTRIBUTES } from "../../thymeleaf/attributes";
+import { JavaClass } from "../javaIndexer";
 import {
   findInlineExpressions,
   findThymeleafExpressions,
@@ -28,6 +29,7 @@ import {
 } from "./featureUtils";
 
 const ATTRIBUTE_NAMES = new Set(THYMELEAF_ATTRIBUTES.map(({ name }) => name));
+const HTMX_ATTRIBUTE_NAMES = new Set(HTMX_ATTRIBUTES.map(({ name }) => name));
 
 export interface ThymeleafSettings {
   readonly templateLocations: readonly string[];
@@ -310,6 +312,27 @@ export function provideCodeActions(
           }
         });
       }
+
+      const javaClass = index.findClass(typeName);
+      if (javaClass && javaClass.uri.startsWith("file:")) {
+        const javaSource = index.getJavaSource(javaClass.uri);
+        if (javaSource) {
+          const edit = generateAddPropertyEdit(javaSource, javaClass, propertyName);
+          if (edit) {
+            actions.push({
+              title: `Add property '${propertyName}' to ${javaClass.name}.java`,
+              kind: CodeActionKind.QuickFix,
+              diagnostics: [diagnostic],
+              edit: {
+                changes: {
+                  [javaClass.uri]: [edit]
+                }
+              }
+            });
+          }
+        }
+      }
+
       actions.push({
         title: `Add <!--/*@thymesVar id="${propertyName}" type="Object"*/--> directive`,
         kind: CodeActionKind.QuickFix,
@@ -615,6 +638,8 @@ function validateModelProperties(
 
 function isKnownAttribute(name: string): boolean {
   return ATTRIBUTE_NAMES.has(name) ||
+    HTMX_ATTRIBUTE_NAMES.has(name) ||
+    name.startsWith("hx-") ||
     name.startsWith("sec:") ||
     name.startsWith("layout:") ||
     name.startsWith("th:lang-") ||
@@ -670,4 +695,63 @@ function levenshtein(left: string, right: string): number {
 
 function rangesOverlap(left: Range, right: Range): boolean {
   return left.start.line <= right.end.line && right.start.line <= left.end.line;
+}
+
+function generateAddPropertyEdit(
+  javaSource: string,
+  javaClass: JavaClass,
+  propertyName: string
+): TextEdit | undefined {
+  const classRegex = new RegExp(`\\b(?:class|record)\\s+${javaClass.name}\\b`);
+  const match = classRegex.exec(javaSource);
+  if (!match) return undefined;
+
+  const openBrace = javaSource.indexOf("{", match.index);
+  if (openBrace < 0) return undefined;
+
+  const closeBrace = findMatchingBrace(javaSource, openBrace);
+  if (closeBrace < 0) return undefined;
+
+  const headerText = javaSource.slice(Math.max(0, match.index - 300), openBrace);
+  const isLombok = /@(Data|Getter|Setter|Value)\b/.test(headerText);
+  const capitalized = propertyName.charAt(0).toUpperCase() + propertyName.slice(1);
+
+  const textToInsert = isLombok
+    ? `    private String ${propertyName};\n\n`
+    : `    private String ${propertyName};\n\n    public String get${capitalized}() {\n        return ${propertyName};\n    }\n\n    public void set${capitalized}(String ${propertyName}) {\n        this.${propertyName} = ${propertyName};\n    }\n\n`;
+
+  const pos = positionAtOffset(javaSource, closeBrace);
+  return TextEdit.insert(pos, textToInsert);
+}
+
+function findMatchingBrace(text: string, openIndex: number): number {
+  let depth = 0;
+  let quote: "'" | '"' | undefined;
+  for (let i = openIndex; i < text.length; i++) {
+    const ch = text[i];
+    if (quote) {
+      if (ch === quote && text[i - 1] !== "\\") quote = undefined;
+    } else if (ch === "'" || ch === '"') {
+      quote = ch;
+    } else if (ch === "/" && text[i + 1] === "/") {
+      const eol = text.indexOf("\n", i);
+      i = eol < 0 ? text.length : eol;
+    } else if (ch === "/" && text[i + 1] === "*") {
+      const commentEnd = text.indexOf("*/", i + 2);
+      i = commentEnd < 0 ? text.length : commentEnd + 1;
+    } else if (ch === "{") {
+      depth++;
+    } else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function positionAtOffset(text: string, offset: number): Position {
+  const lines = text.slice(0, offset).split("\n");
+  const line = lines.length - 1;
+  const character = lines[line].length;
+  return Position.create(line, character);
 }

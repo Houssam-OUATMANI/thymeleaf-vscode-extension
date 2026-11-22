@@ -10,6 +10,9 @@ import {
   TextEdit
 } from "vscode-languageserver/node";
 import {
+  HTMX_ATTRIBUTES,
+  HTMX_SWAP_VALUES,
+  HTMX_TARGET_VALUES,
   SEC_ATTRIBUTES,
   SEC_AUTHENTICATION_VALUES,
   SEC_AUTHORIZE_ACL_VALUES,
@@ -111,22 +114,27 @@ export function provideCompletions(
       .filter(matchesRoute)
       .map((route) => {
         const snippet = generateRouteSnippet(route);
-        const insertText = isInsideAtExpr ? snippet.insertText : `@{${snippet.insertText}}`;
+        const insertText = routeContext.isRawUrl
+          ? route
+          : isInsideAtExpr
+            ? snippet.insertText
+            : `@{${snippet.insertText}}`;
         const isSecurityRoute = securityRoutes.has(route);
+        const hasParams = snippet.hasParams && !routeContext.isRawUrl;
         return {
           label: route,
           kind: CompletionItemKind.Reference,
-          detail: snippet.hasParams
+          detail: hasParams
             ? "Spring route with parameters"
             : isSecurityRoute
               ? "Spring Security route"
               : "Spring controller route",
-          documentation: snippet.hasParams
+          documentation: hasParams
             ? `Dynamic route with parameters:\n\`${insertText}\``
             : `Spring ${isSecurityRoute ? "Security" : "controller"} route: \`${route}\``,
           insertText,
           textEdit: TextEdit.replace(replaceRange, insertText),
-          insertTextFormat: snippet.isSnippet ? InsertTextFormat.Snippet : InsertTextFormat.PlainText,
+          insertTextFormat: snippet.isSnippet && !routeContext.isRawUrl ? InsertTextFormat.Snippet : InsertTextFormat.PlainText,
           sortText: `0000_0_${route}`
         };
       });
@@ -134,7 +142,7 @@ export function provideCompletions(
     const staticItems = index.staticFilePaths
       .filter(matchesRoute)
       .map((staticPath) => {
-        const insertText = isInsideAtExpr ? staticPath : `@{${staticPath}}`;
+        const insertText = routeContext.isRawUrl || isInsideAtExpr ? staticPath : `@{${staticPath}}`;
         return {
           label: staticPath,
           kind: CompletionItemKind.File,
@@ -267,6 +275,48 @@ export function provideCompletions(
 
   const modelNameContext = findModelNameContext(text, offset, document.uri, index);
   if (modelNameContext) {
+    if (modelNameContext.isStaticT) {
+      const prefix = modelNameContext.staticPrefix ?? "";
+      const classItems: CompletionItem[] = [];
+      const seen = new Set<string>();
+      for (const cls of index.javaClasses) {
+        if (!seen.has(cls.name) && cls.name.startsWith(prefix)) {
+          seen.add(cls.name);
+          classItems.push({
+            label: cls.name,
+            kind: CompletionItemKind.Class,
+            detail: cls.qualifiedName,
+            textEdit: TextEdit.replace(
+              Range.create(
+                position.line,
+                Math.max(0, position.character - prefix.length),
+                position.line,
+                position.character
+              ),
+              cls.name
+            )
+          });
+        }
+        if (cls.qualifiedName !== cls.name && !seen.has(cls.qualifiedName) && cls.qualifiedName.startsWith(prefix)) {
+          seen.add(cls.qualifiedName);
+          classItems.push({
+            label: cls.qualifiedName,
+            kind: CompletionItemKind.Class,
+            detail: cls.qualifiedName,
+            textEdit: TextEdit.replace(
+              Range.create(
+                position.line,
+                Math.max(0, position.character - prefix.length),
+                position.line,
+                position.character
+              ),
+              cls.qualifiedName
+            )
+          });
+        }
+      }
+      return prioritizeThymeleaf(classItems);
+    }
     const modelAttributes = new Map(
       index.modelAttributesForTemplate(modelNameContext.templateName, document.uri)
     );
@@ -348,8 +398,8 @@ export function provideCompletions(
   }
 
   if (isInsideTag(text, offset) && isInsideAttributeValue(text, offset)) {
-    const secAttribute = findSecAttributeValueContext(text, offset);
-    if (secAttribute === "sec:authorize" || secAttribute === "sec:authorize-expr") {
+    const attrValueContext = findAttributeValueContext(text, offset);
+    if (attrValueContext === "sec:authorize" || attrValueContext === "sec:authorize-expr") {
       return SEC_AUTHORIZE_SNIPPETS.map(({ label, snippet, detail }) => ({
         label,
         kind: CompletionItemKind.Value,
@@ -359,7 +409,7 @@ export function provideCompletions(
         sortText: `0000_0_${label}`
       }));
     }
-    if (secAttribute === "sec:authentication") {
+    if (attrValueContext === "sec:authentication") {
       return SEC_AUTHENTICATION_VALUES.map(({ label, detail }) => ({
         label,
         kind: CompletionItemKind.Value,
@@ -367,7 +417,7 @@ export function provideCompletions(
         sortText: `0000_0_${label}`
       }));
     }
-    if (secAttribute === "sec:authorize-url") {
+    if (attrValueContext === "sec:authorize-url") {
       return SEC_AUTHORIZE_URL_VALUES.map(({ label, detail }) => ({
         label,
         kind: CompletionItemKind.Value,
@@ -375,8 +425,25 @@ export function provideCompletions(
         sortText: `0000_0_${label}`
       }));
     }
-    if (secAttribute === "sec:authorize-acl") {
+    if (attrValueContext === "sec:authorize-acl") {
       return SEC_AUTHORIZE_ACL_VALUES.map(({ label, detail }) => ({
+        label,
+        kind: CompletionItemKind.Value,
+        detail,
+        sortText: `0000_0_${label}`
+      }));
+    }
+    if (attrValueContext === "hx-swap") {
+      return HTMX_SWAP_VALUES.map(({ label, detail, documentation }) => ({
+        label,
+        kind: CompletionItemKind.Value,
+        detail,
+        documentation,
+        sortText: `0000_0_${label}`
+      }));
+    }
+    if (attrValueContext === "hx-target") {
+      return HTMX_TARGET_VALUES.map(({ label, detail }) => ({
         label,
         kind: CompletionItemKind.Value,
         detail,
@@ -393,8 +460,10 @@ export function provideCompletions(
     const lowerPrefix = prefix.toLowerCase();
     const isDataTh = lowerPrefix.startsWith("data-th-");
     const isDataSec = lowerPrefix.startsWith("data-sec-");
+    const isDataHx = lowerPrefix.startsWith("data-hx-");
     const isTh = lowerPrefix.startsWith("th:");
     const isSec = lowerPrefix.startsWith("sec:") || isDataSec;
+    const isHx = lowerPrefix.startsWith("hx-") || isDataHx;
     const items: CompletionItem[] = [];
 
     const thPrefix = isDataTh
@@ -437,27 +506,49 @@ export function provideCompletions(
     // sec: attribute name completions
     if (isSec) {
       for (const { name, description, value } of SEC_ATTRIBUTES) {
-      if (name.toLowerCase().startsWith(secPrefix)) {
-        const completionName = isDataSec
-          ? `data-sec-${name.slice("sec:".length)}`
-          : name;
-        items.push({
-          label: completionName,
-          kind: CompletionItemKind.Property,
-          detail: value,
-          documentation: description,
-          textEdit: TextEdit.replace(
-            Range.create(document.positionAt(startOffset), position),
-            `${completionName}="$1"`
-          ),
-          insertTextFormat: 2,
-          sortText: `0000_0_${completionName}`
-        });
+        if (name.toLowerCase().startsWith(secPrefix)) {
+          const completionName = isDataSec
+            ? `data-sec-${name.slice("sec:".length)}`
+            : name;
+          items.push({
+            label: completionName,
+            kind: CompletionItemKind.Property,
+            detail: value,
+            documentation: description,
+            textEdit: TextEdit.replace(
+              Range.create(document.positionAt(startOffset), position),
+              `${completionName}="$1"`
+            ),
+            insertTextFormat: 2,
+            sortText: `0000_0_${completionName}`
+          });
+        }
       }
     }
+
+    // hx- attribute name completions
+    if (isHx) {
+      for (const { name, description, value } of HTMX_ATTRIBUTES) {
+        const rawName = name.slice("hx-".length);
+        const completionName = isDataHx ? `data-hx-${rawName}` : name;
+        if (completionName.toLowerCase().startsWith(lowerPrefix)) {
+          items.push({
+            label: completionName,
+            kind: CompletionItemKind.Property,
+            detail: value,
+            documentation: description,
+            textEdit: TextEdit.replace(
+              Range.create(document.positionAt(startOffset), position),
+              `${completionName}="$1"`
+            ),
+            insertTextFormat: 2,
+            sortText: `0000_0_${completionName}`
+          });
+        }
+      }
     }
 
-    if (!isTh && !isDataTh && !isSec) {
+    if (!isTh && !isDataTh && !isSec && !isHx) {
       const htmlAttributes = getHtmlAttributesForTag(tagName);
       const specificAttributes = TAG_SPECIFIC_HTML_ATTRIBUTES[tagName] ?? [];
       const specificNames = new Set(specificAttributes.map((a) => a.name));
@@ -477,6 +568,23 @@ export function provideCompletions(
             ),
             insertTextFormat: 2,
             sortText: isSpecific ? `0000_1_${attr.name}` : `0000_2_${attr.name}`
+          });
+        }
+      }
+
+      for (const { name, description, value } of HTMX_ATTRIBUTES) {
+        if (name.toLowerCase().startsWith(lowerPrefix)) {
+          items.push({
+            label: name,
+            kind: CompletionItemKind.Property,
+            detail: value,
+            documentation: description,
+            textEdit: TextEdit.replace(
+              Range.create(document.positionAt(startOffset), position),
+              `${name}="$1"`
+            ),
+            insertTextFormat: 2,
+            sortText: `0000_1_${name}`
           });
         }
       }
@@ -643,7 +751,7 @@ function findModelPropertyContext(
 
   const bodyOffset = expression.start + 2;
   const beforeCursor = expression.body.slice(0, Math.max(0, offset - bodyOffset));
-  const chainMatch = /([@#\w$]+(?:\s*(?:\.|\?\.)\s*[\w$]+(?:\s*\([^()]*\))?)*)\s*(?:\.|\?\.)\s*([\w$]*)$/.exec(beforeCursor);
+  const chainMatch = /((?:T\s*\(\s*[\w$.]+\s*\)|[@#\w$]+)(?:\s*(?:\.|\?\.)\s*[\w$]+(?:\s*\([^()]*\))?)*)\s*(?:\.|\?\.)\s*([\w$]*)$/.exec(beforeCursor);
   if (!chainMatch) return undefined;
 
   const resolved = resolveModelPath(
@@ -667,13 +775,17 @@ function findModelNameContext(
   offset: number,
   documentUri: string,
   index: ProjectIndex
-): { templateName: string; prefix: string } | undefined {
+): { templateName: string; prefix: string; isStaticT?: boolean; staticPrefix?: string } | undefined {
   const template = index.findTemplateByUri(documentUri);
   const templateName = template?.name ?? "";
   const expression = findEnclosingExpression(text, offset);
   if (!expression || expression.prefix !== "$") return undefined;
   const bodyStart = expression.start + 2;
   const beforeCursor = expression.body.slice(0, Math.max(0, offset - bodyStart));
+  const tMatch = /T\s*\(\s*([\w$.]*)$/.exec(beforeCursor);
+  if (tMatch) {
+    return { templateName, prefix: "", isStaticT: true, staticPrefix: tMatch[1] };
+  }
   const lastDot = beforeCursor.lastIndexOf(".");
   if (lastDot >= 0) return undefined;
   const match = /([@#\w$]*)$/.exec(beforeCursor);
@@ -706,6 +818,7 @@ interface RouteContextInfo {
   readonly routePrefix: string;
   readonly startOffset: number;
   readonly isInsideAtExpr: boolean;
+  readonly isRawUrl?: boolean;
 }
 
 function findRouteCompletionContext(
@@ -739,15 +852,17 @@ function findRouteCompletionContext(
     }
   }
 
-  // Also support URL attributes where user started typing a slash: th:href="/", th:action="/"
-  const attrMatch = /(?:th:href|th:action|th:src|th:formaction)\s*=\s*["']([^"']*)$/.exec(linePrefix);
+  // Also support URL attributes where user started typing a slash: th:href="/", th:action="/", hx-get="/"
+  const attrMatch = /(?:th:href|th:action|th:src|th:formaction|hx-get|hx-post|hx-put|hx-delete|hx-patch|data-hx-get|data-hx-post|data-hx-put|data-hx-delete|data-hx-patch)\s*=\s*["']([^"']*)$/.exec(linePrefix);
   if (attrMatch) {
     const typed = attrMatch[1];
+    const isHtmx = /(?:hx-|data-hx-)/.test(attrMatch[0]);
     if (typed.startsWith("/")) {
       return {
         routePrefix: typed,
         startOffset: lineStartOffset + linePrefix.length - typed.length,
-        isInsideAtExpr: false
+        isInsideAtExpr: isHtmx ? true : false,
+        isRawUrl: isHtmx
       };
     }
   }
@@ -828,9 +943,9 @@ function findMessageKeyContext(linePrefix: string): string | undefined {
 }
 
 /**
- * Returns the Spring Security attribute whose value contains the cursor.
+ * Returns the attribute whose value contains the cursor (canonicalized to th:, sec:, hx-, etc.).
  */
-function findSecAttributeValueContext(text: string, offset: number): string | undefined {
+function findAttributeValueContext(text: string, offset: number): string | undefined {
   const tagStart = text.lastIndexOf("<", offset);
   if (tagStart < 0) return undefined;
 
@@ -858,7 +973,10 @@ function findSecAttributeValueContext(text: string, offset: number): string | un
   if (attributeName.startsWith("data-sec-")) {
     return `sec:${attributeName.slice("data-sec-".length)}`;
   }
-  return attributeName.startsWith("sec:") ? attributeName : undefined;
+  if (attributeName.startsWith("data-hx-")) {
+    return `hx-${attributeName.slice("data-hx-".length)}`;
+  }
+  return attributeName;
 }
 
 function getExecutionPropertyAlias(methodName: string): string | undefined {

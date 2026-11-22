@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -477,6 +478,17 @@ export class ProjectIndex {
     if (this.ambiguousClassNames.has(rawType)) return undefined;
     if (this.ambiguousCompilerAliases.has(rawType)) return undefined;
     return this.compilerTypes.get(rawType) ?? this.classesByName.get(rawType);
+  }
+
+  public getJavaSource(uri: string): string | undefined {
+    try {
+      const filePath = path.resolve(fileURLToPath(uri));
+      const entry = this.javaSourceCache.get(filePath);
+      if (entry) return entry.content;
+      return readFileSync(filePath, "utf8");
+    } catch {
+      return undefined;
+    }
   }
 
   public propertyNamesForType(typeName: string): readonly string[] {

@@ -6,14 +6,16 @@ import {
 } from "vscode-languageserver/node";
 import { findThymeleafAttributes } from "../../thymeleaf/htmlParser";
 import {
+  HTMX_ATTRIBUTES,
+  HtmxAttribute,
   SEC_ATTRIBUTES,
   SecurityAttribute,
   THYMELEAF_ATTRIBUTES,
   ThymeleafAttribute
 } from "../../thymeleaf/attributes";
 
-const ATTRIBUTE_BY_NAME = new Map<string, ThymeleafAttribute | SecurityAttribute>(
-  [...THYMELEAF_ATTRIBUTES, ...SEC_ATTRIBUTES].map((attr) => [attr.name, attr])
+const ATTRIBUTE_BY_NAME = new Map<string, ThymeleafAttribute | SecurityAttribute | HtmxAttribute>(
+  [...THYMELEAF_ATTRIBUTES, ...SEC_ATTRIBUTES, ...HTMX_ATTRIBUTES].map((attr) => [attr.name, attr])
 );
 import {
   findInlineExpressions,
@@ -83,9 +85,17 @@ export function provideDefinition(
     const modelDefinition = findModelDefinitionAt(text, offset, template.name, index, document.uri);
     if (modelDefinition) return modelDefinition;
 
+    const enclosing = findEnclosingExpression(text, offset);
+    if (enclosing) {
+      const target = findExpressionTargetAt(enclosing, text, offset);
+      if (target?.kind === "static-class") {
+        const javaClass = index.findClass(target.name);
+        if (javaClass) return locationAt(javaClass.uri, javaClass.position, target.range);
+      }
+    }
+
     const property = findModelPropertyAt(text, offset, template.name, index, document.uri);
     if (property) {
-      const enclosing = findEnclosingExpression(text, offset);
       const target = enclosing ? findExpressionTargetAt(enclosing, text, offset) : undefined;
       return locationAt(property.uri, property.position, target?.range);
     }
@@ -187,6 +197,10 @@ export function provideTypeDefinition(
   const expression = findEnclosingExpression(text, offset);
   if (!expression || expression.prefix !== "$") return undefined;
   const target = findExpressionTargetAt(expression, text, offset);
+  if (target?.kind === "static-class") {
+    const javaClass = index.findClass(target.name);
+    return javaClass ? locationAt(javaClass.uri, javaClass.position, target.range) : undefined;
+  }
   if (!target || target.kind !== "root") return undefined;
 
   const modelAttributes = new Map(
@@ -360,6 +374,19 @@ export function provideHover(
     }
 
     const target = findExpressionTargetAt(expr, text, offset);
+    if (target?.kind === "static-class") {
+      const javaClass = index.findClass(target.name);
+      if (javaClass) {
+        const javadoc = javaClass.javadoc ? `\n\n${javaClass.javadoc}` : "";
+        return {
+          contents: {
+            kind: "markdown",
+            value: `**${javaClass.qualifiedName}**${javadoc}`
+          },
+          range: target.range
+        };
+      }
+    }
     if (target && target.kind === "member" && target.receiverText?.startsWith("#")) {
       const execObj = THYMELEAF_EXECUTION_OBJECTS[target.receiverText];
       if (execObj) {
@@ -950,7 +977,7 @@ function findClosingParenthesis(text: string, openOffset: number): number {
 
 interface ExpressionTarget {
   readonly subPath: string;
-  readonly kind: "root" | "member";
+  readonly kind: "root" | "member" | "static-class";
   readonly name: string;
   readonly range: Range;
   readonly isMethodCall?: boolean;
@@ -992,6 +1019,28 @@ function findExpressionTargetAt(
     }
 
     let accessOffset = rootMatch.index + rootMatch[0].length;
+    if (rootName === "T") {
+      const staticClassMatch = /^\s*\(\s*([\w$.]+)\s*\)/.exec(sub.subPath.slice(accessOffset));
+      if (staticClassMatch) {
+        const fullMatch = staticClassMatch[0];
+        const className = staticClassMatch[1];
+        const classOffsetInMatch = fullMatch.indexOf(className);
+        const classStartRel = sub.offset + accessOffset + classOffsetInMatch;
+        const classEndRel = classStartRel + className.length;
+        const classStartDoc = bodyStart + classStartRel;
+        const classEndDoc = bodyStart + classEndRel;
+
+        if (offset >= classStartDoc && offset <= classEndDoc) {
+          return {
+            subPath: sub.subPath,
+            kind: "static-class",
+            name: className,
+            range: rangeAtOffset(text, classStartDoc, classEndDoc)
+          };
+        }
+        accessOffset += fullMatch.length;
+      }
+    }
     while (accessOffset < sub.subPath.length) {
       const access = readMemberAccess(sub.subPath, accessOffset);
       if (!access) break;
@@ -1027,6 +1076,10 @@ function findModelDefinitionAt(
   const expression = findEnclosingExpression(text, offset);
   if (!expression || expression.prefix !== "$") return undefined;
   const target = findExpressionTargetAt(expression, text, offset);
+  if (target?.kind === "static-class") {
+    const javaClass = index.findClass(target.name);
+    return javaClass ? locationAt(javaClass.uri, javaClass.position, target.range) : undefined;
+  }
   if (!target || target.kind !== "root") return undefined;
   const modelName = target.name;
   const originRange = target.range;

@@ -4074,3 +4074,258 @@ public class ReportData {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("supports HTMX attributes (hx-get, hx-post, hx-swap, hx-target) with validation, completion and hover", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-htmx-"));
+  const javaDir = path.join(root, "src", "main", "java", "com", "app");
+  const templatesDir = path.join(root, "src", "main", "resources", "templates");
+  const templatePath = path.join(templatesDir, "items.html");
+
+  try {
+    await Promise.all([
+      mkdir(javaDir, { recursive: true }),
+      mkdir(templatesDir, { recursive: true })
+    ]);
+
+    await Promise.all([
+      writeFile(
+        path.join(javaDir, "ItemController.java"),
+        `package com.app;
+import org.springframework.stereotype.Controller;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PostMapping;
+@Controller
+public class ItemController {
+  @GetMapping("/items/list")
+  public String list() { return "items"; }
+  @PostMapping("/items/create")
+  public String create() { return "items"; }
+}`
+      ),
+      writeFile(
+        templatePath,
+        `<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+  <button hx-get="/items/list" hx-target="#container" hx-swap="outerHTML">Load</button>
+  <button data-hx-post="/items/create" data-hx-target="this" data-hx-swap="innerHTML">Save</button>
+</body>
+</html>`
+      )
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const content = await readFile(templatePath, "utf-8");
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, content);
+
+    // 1. Validation: HTMX and data-hx-* attributes must not trigger unknown-attribute warnings
+    const diagnostics = validateDocument(doc, index, DEFAULT_SETTINGS);
+    const unknownAttrErrors = diagnostics.filter((d) => d.code === "unknown-attribute");
+    assert.equal(unknownAttrErrors.length, 0, "No unknown-attribute diagnostics expected for HTMX attributes");
+
+    // 2. Attribute name completion: inside tag after "hx-"
+    const attrTestSnippet = `<button hx-`;
+    const docAttr = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 2, attrTestSnippet);
+    const attrCompletions = provideCompletions(docAttr, docAttr.positionAt(attrTestSnippet.length), index);
+    assert.ok(attrCompletions.some((c) => c.label === "hx-get"), "Expected 'hx-get' attribute completion");
+    assert.ok(attrCompletions.some((c) => c.label === "hx-post"), "Expected 'hx-post' attribute completion");
+    assert.ok(attrCompletions.some((c) => c.label === "hx-swap"), "Expected 'hx-swap' attribute completion");
+
+    // 3. Attribute value completion: inside hx-swap="..."
+    const swapSnippet = `<button hx-swap="`;
+    const docSwap = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 3, swapSnippet);
+    const swapCompletions = provideCompletions(docSwap, docSwap.positionAt(swapSnippet.length), index);
+    assert.ok(swapCompletions.some((c) => c.label === "outerHTML"), "Expected 'outerHTML' inside hx-swap");
+    assert.ok(swapCompletions.some((c) => c.label === "innerHTML"), "Expected 'innerHTML' inside hx-swap");
+
+    // 4. Attribute value completion: inside hx-target="..."
+    const targetSnippet = `<button hx-target="`;
+    const docTarget = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 4, targetSnippet);
+    const targetCompletions = provideCompletions(docTarget, docTarget.positionAt(targetSnippet.length), index);
+    assert.ok(targetCompletions.some((c) => c.label === "this"), "Expected 'this' inside hx-target");
+    assert.ok(targetCompletions.some((c) => c.label === "closest "), "Expected 'closest ' inside hx-target");
+
+    // 5. Route completion inside hx-get="/": raw route without @{} and without duplicate slashes
+    const routeSnippet = `<button hx-get="/`;
+    const docRoute = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 5, routeSnippet);
+    const routeCompletions = provideCompletions(docRoute, docRoute.positionAt(routeSnippet.length), index);
+    const itemRoute = routeCompletions.find((c) => c.label === "/items/list");
+    assert.ok(itemRoute, "Expected '/items/list' route completion");
+    assert.equal(itemRoute.insertText, "/items/list", "Raw route path should be inserted without @{}");
+
+    // 6. Hover documentation on hx-get
+    const hoverOffset = content.indexOf("hx-get");
+    const hover = provideHover(doc, doc.positionAt(hoverOffset + 2), index);
+    assert.ok(hover, "Expected hover on hx-get");
+    assert.ok(hover.contents.value.includes("hx-get"), "Hover should describe hx-get");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("supports SpEL T(...) static class, method and enum resolution, navigation and completion", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-spel-t-"));
+  const javaDir = path.join(root, "src", "main", "java", "com", "app");
+  const templatesDir = path.join(root, "src", "main", "resources", "templates");
+  const templatePath = path.join(templatesDir, "order.html");
+
+  try {
+    await Promise.all([
+      mkdir(javaDir, { recursive: true }),
+      mkdir(templatesDir, { recursive: true })
+    ]);
+
+    await Promise.all([
+      writeFile(
+        path.join(javaDir, "OrderStatus.java"),
+        `package com.app;
+public enum OrderStatus {
+  PENDING,
+  SHIPPED,
+  DELIVERED;
+  public boolean isFinalState() { return this == DELIVERED; }
+}`
+      ),
+      writeFile(
+        path.join(javaDir, "OrderController.java"),
+        `package com.app;
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.GetMapping;
+@Controller
+public class OrderController {
+  @GetMapping("/order")
+  public String order(Model model) {
+    model.addAttribute("status", OrderStatus.PENDING);
+    return "order";
+  }
+}`
+      ),
+      writeFile(
+        templatePath,
+        `<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+  <div th:if="\${status == T(com.app.OrderStatus).PENDING}">Order is pending</div>
+  <div th:text="\${T(com.app.OrderStatus).DELIVERED.isFinalState()}">Done</div>
+</body>
+</html>`
+      )
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const content = await readFile(templatePath, "utf-8");
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, content);
+
+    // 1. Validation: T(com.app.OrderStatus).PENDING must NOT produce undefined-variable or unknown-model-property
+    const diagnostics = validateDocument(doc, index, DEFAULT_SETTINGS);
+    const errors = diagnostics.filter((d) => d.code === "undefined-variable" || d.code === "unknown-model-property");
+    assert.equal(errors.length, 0, "No model or variable errors expected for T(...) enum references");
+
+    // 2. Member completion: typing T(com.app.OrderStatus). must suggest enum constants & methods
+    const completionSnippet = `<div th:text="\${T(com.app.OrderStatus).`;
+    const docComp = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 2, completionSnippet);
+    const completions = provideCompletions(docComp, docComp.positionAt(completionSnippet.length), index);
+    assert.ok(completions.some((c) => c.label === "PENDING"), "Expected 'PENDING' enum constant in completions");
+    assert.ok(completions.some((c) => c.label === "DELIVERED"), "Expected 'DELIVERED' enum constant in completions");
+    assert.ok(completions.some((c) => c.label === "isFinalState()"), "Expected 'isFinalState()' enum method in completions");
+
+    // 3. Navigation: Go to Definition on OrderStatus inside T(com.app.OrderStatus)
+    const classOffset = content.indexOf("OrderStatus");
+    const classDef = provideDefinition(doc, doc.positionAt(classOffset + 2), index);
+    assert.ok(classDef, "Expected definition on OrderStatus class name");
+    assert.ok(classDef.uri.includes("OrderStatus.java"));
+
+    // 4. Navigation: Go to Definition on PENDING after T(com.app.OrderStatus).
+    const propOffset = content.indexOf("PENDING");
+    const propDef = provideDefinition(doc, doc.positionAt(propOffset + 2), index);
+    assert.ok(propDef, "Expected definition on PENDING enum constant");
+    assert.ok(propDef.uri.includes("OrderStatus.java"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("offers Quick Fix to add missing property to Java entity class", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-quickfix-prop-"));
+  const javaDir = path.join(root, "src", "main", "java", "com", "app");
+  const templatesDir = path.join(root, "src", "main", "resources", "templates");
+  const categoryJavaPath = path.join(javaDir, "Category.java");
+  const templatePath = path.join(templatesDir, "category.html");
+
+  try {
+    await Promise.all([
+      mkdir(javaDir, { recursive: true }),
+      mkdir(templatesDir, { recursive: true })
+    ]);
+
+    await Promise.all([
+      writeFile(
+        categoryJavaPath,
+        `package com.app;
+
+public class Category {
+  private String name;
+
+  public String getName() {
+    return name;
+  }
+}`
+      ),
+      writeFile(
+        path.join(javaDir, "CategoryController.java"),
+        `package com.app;
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.GetMapping;
+@Controller
+public class CategoryController {
+  @GetMapping("/category")
+  public String view(Model model) {
+    model.addAttribute("category", new Category());
+    return "category";
+  }
+}`
+      ),
+      writeFile(
+        templatePath,
+        `<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+  <td th:text="\${category.createdAt}"></td>
+</body>
+</html>`
+      )
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const content = await readFile(templatePath, "utf-8");
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, content);
+
+    // 1. Validation reports unknown-model-property for createdAt
+    const diagnostics = validateDocument(doc, index, DEFAULT_SETTINGS);
+    const propError = diagnostics.find((d) => d.code === "unknown-model-property");
+    assert.ok(propError, "Expected unknown-model-property diagnostic");
+    assert.ok(propError.message.includes("createdAt"));
+
+    // 2. CodeActions should include Quick Fix to add property to Category.java
+    const actions = provideCodeActions(doc, propError.range, [propError], index);
+    const addPropAction = actions.find((a) => a.title.includes("Add property 'createdAt' to Category.java"));
+    assert.ok(addPropAction, "Expected 'Add property createdAt to Category.java' quick fix");
+
+    // 3. Inspect generated edit
+    const categoryUri = pathToFileURL(categoryJavaPath).toString();
+    const edits = addPropAction.edit?.changes?.[categoryUri];
+    assert.ok(edits && edits.length === 1, "Expected single TextEdit in Category.java");
+    assert.ok(edits[0].newText.includes("private String createdAt;"), "Edit should declare createdAt field");
+    assert.ok(edits[0].newText.includes("getCreatedAt()"), "Edit should declare getter for createdAt");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

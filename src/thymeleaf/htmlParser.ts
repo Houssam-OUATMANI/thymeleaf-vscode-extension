@@ -113,12 +113,15 @@ function readTagAttributes(
       canonicalName = `sec:${name.slice("data-sec-".length)}`;
     } else if (name.startsWith("data-layout-")) {
       canonicalName = `layout:${name.slice("data-layout-".length)}`;
+    } else if (name.startsWith("data-hx-")) {
+      canonicalName = `hx-${name.slice("data-hx-".length)}`;
     }
 
     if (
       canonicalName.startsWith("th:") ||
       canonicalName.startsWith("sec:") ||
-      canonicalName.startsWith("layout:")
+      canonicalName.startsWith("layout:") ||
+      canonicalName.startsWith("hx-")
     ) {
       attributes.push({
         name: canonicalName,

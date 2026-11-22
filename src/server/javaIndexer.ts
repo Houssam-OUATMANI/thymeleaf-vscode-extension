@@ -290,7 +290,26 @@ function parseJavaSource(
     }
     const superTypeNames = readSuperTypeNames(tokens, index + 2, bodyStart);
 
-    const classMembers = readClassMembers(tokens, bodyStart, bodyEnd);
+    let membersBodyStart = bodyStart;
+    if (declarationKeyword === "enum") {
+      let enumBraceDepth = 1;
+      let enumParenDepth = 0;
+      for (let i = bodyStart + 1; i < bodyEnd; i++) {
+        const t = tokens[i].text;
+        if (t === "{") enumBraceDepth++;
+        else if (t === "}") enumBraceDepth--;
+        else if (t === "(") enumParenDepth++;
+        else if (t === ")") enumParenDepth--;
+        else if (t === ";" && enumBraceDepth === 1 && enumParenDepth === 0) {
+          membersBodyStart = i;
+          break;
+        }
+      }
+    }
+
+    const classMembers = declarationKeyword === "enum" && membersBodyStart === bodyStart
+      ? []
+      : readClassMembers(tokens, membersBodyStart, bodyEnd);
     if (
       classAnnotations.some(({ name }) => name === "Configuration" || name === "EnableWebSecurity") ||
       classMembers.some((member) =>
@@ -325,6 +344,22 @@ function parseJavaSource(
           }
         }
       }
+    } else if (declarationKeyword === "enum") {
+      const enumConstants = parseEnumConstants(tokens, bodyStart + 1, bodyEnd);
+      for (const constant of enumConstants) {
+        properties.set(constant.name, {
+          name: constant.name,
+          typeName: qualifiedName,
+          uri,
+          position: positionAt(source, tokens[constant.tokenIndex].start),
+          renameable: true,
+          ...(constant.javadoc !== undefined && { javadoc: constant.javadoc })
+        });
+        methodReturnTypes.set(constant.name, qualifiedName);
+      }
+      methodReturnTypes.set("name", "java.lang.String");
+      methodReturnTypes.set("ordinal", "int");
+      methodReturnTypes.set("values", `${qualifiedName}[]`);
     }
 
     for (const member of classMembers) {
@@ -916,6 +951,69 @@ function parseParameters(tokens: readonly Token[], start: number, end: number): 
   }
 
   return parameters;
+}
+
+interface EnumConstant {
+  readonly name: string;
+  readonly tokenIndex: number;
+  readonly javadoc?: string;
+}
+
+function parseEnumConstants(
+  tokens: readonly Token[],
+  start: number,
+  end: number
+): EnumConstant[] {
+  const constants: EnumConstant[] = [];
+  let index = start;
+
+  while (index < end) {
+    const token = tokens[index];
+    if (token.text === ";") break;
+
+    // Skip annotations @...
+    if (token.text === "@") {
+      index += 1;
+      if (index < end && tokens[index].kind === "identifier") index += 1;
+      if (index < end && tokens[index].text === "(") {
+        const closeParen = findMatching(tokens, index, "(", ")");
+        index = closeParen >= 0 ? closeParen + 1 : index + 1;
+      }
+      continue;
+    }
+
+    if (token.kind === "identifier") {
+      if (["public", "protected", "private", "static", "final", "abstract", "default"].includes(token.text)) {
+        break;
+      }
+      const constantName = token.text;
+      const tokenIndex = index;
+      const javadoc = token.leadingJavadoc;
+      constants.push({ name: constantName, tokenIndex, ...(javadoc !== undefined && { javadoc }) });
+
+      index += 1;
+      // Skip arguments (arg1, arg2)
+      if (index < end && tokens[index].text === "(") {
+        const closeParen = findMatching(tokens, index, "(", ")");
+        index = closeParen >= 0 ? closeParen + 1 : index + 1;
+      }
+      // Skip constant class body { ... }
+      if (index < end && tokens[index].text === "{") {
+        const closeBrace = findMatching(tokens, index, "{", "}");
+        index = closeBrace >= 0 ? closeBrace + 1 : index + 1;
+      }
+
+      if (index < end && tokens[index].text === ",") {
+        index += 1;
+      } else if (index < end && tokens[index].text === ";") {
+        break;
+      }
+    } else {
+      index += 1;
+    }
+  }
+
+  return constants;
 }
 
 function findLocalVariables(

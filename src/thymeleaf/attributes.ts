@@ -188,3 +188,56 @@ export const SEC_AUTHORIZE_ACL_VALUES: ReadonlyArray<{ label: string; detail: st
   { label: "${object} :: 'READ'", detail: "Check READ permission on a domain object" },
   { label: "${object} :: 'WRITE'", detail: "Check WRITE permission on a domain object" }
 ];
+
+export interface HtmxAttribute {
+  readonly name: string;
+  readonly description: string;
+  readonly value: string;
+}
+
+export const HTMX_ATTRIBUTES: readonly HtmxAttribute[] = [
+  { name: "hx-get", description: "Issues a GET request to the given URL.", value: "/url" },
+  { name: "hx-post", description: "Issues a POST request to the given URL.", value: "/url" },
+  { name: "hx-put", description: "Issues a PUT request to the given URL.", value: "/url" },
+  { name: "hx-delete", description: "Issues a DELETE request to the given URL.", value: "/url" },
+  { name: "hx-patch", description: "Issues a PATCH request to the given URL.", value: "/url" },
+  { name: "hx-target", description: "Specifies the target element to be swapped.", value: "#target" },
+  { name: "hx-swap", description: "Controls how the response is swapped into the DOM.", value: "innerHTML" },
+  { name: "hx-trigger", description: "Specifies the event that triggers the request.", value: "click" },
+  { name: "hx-include", description: "Includes additional element values in the request.", value: "closest form" },
+  { name: "hx-select", description: "Selects a subset of the server response to swap in.", value: "#content" },
+  { name: "hx-select-oob", description: "Selects content from response for out-of-band swaps.", value: "#target" },
+  { name: "hx-indicator", description: "The element to put the `htmx-request` class on during the request.", value: "#spinner" },
+  { name: "hx-push-url", description: "Pushes the URL into the browser location bar.", value: "true" },
+  { name: "hx-confirm", description: "Shows a confirm() dialog before issuing a request.", value: "Are you sure?" },
+  { name: "hx-prompt", description: "Shows a prompt() before submitting the request.", value: "Enter value" },
+  { name: "hx-vals", description: "Adds values to submit with the request (JSON or javascript:).", value: "js:{}" },
+  { name: "hx-headers", description: "Adds headers to submit with the request (JSON format).", value: "{}" },
+  { name: "hx-params", description: "Filters which parameters to include with the request.", value: "*" },
+  { name: "hx-disable", description: "Disables htmx processing for the given element and children.", value: "" },
+  { name: "hx-disabled-elt", description: "Disables elements for the duration of the request.", value: "this" },
+  { name: "hx-ext", description: "Includes an htmx extension.", value: "json-enc" },
+  { name: "hx-sync", description: "Controls how requests are synchronized across elements.", value: "closest form:abort" },
+  { name: "hx-validate", description: "Forces element to validate HTML5 form before request.", value: "true" },
+  { name: "hx-boost", description: "Progressively enhances links and forms to use AJAX.", value: "true" },
+  { name: "hx-on", description: "Handle any HTML event inline with vanilla JavaScript.", value: "click: alert('Clicked!')" }
+];
+
+export const HTMX_SWAP_VALUES: ReadonlyArray<{ label: string; detail: string; documentation?: string }> = [
+  { label: "innerHTML", detail: "Replace the inner html of the target (default)", documentation: "Replace the inner HTML of the target element." },
+  { label: "outerHTML", detail: "Replace the entire target element with the response", documentation: "Replace the target element itself with the response." },
+  { label: "beforebegin", detail: "Insert response before target element", documentation: "Insert the response immediately before the target element." },
+  { label: "afterbegin", detail: "Insert response before first child of target", documentation: "Insert the response before the first child of the target element." },
+  { label: "beforeend", detail: "Insert response after last child of target", documentation: "Insert the response after the last child of the target element." },
+  { label: "afterend", detail: "Insert response after target element", documentation: "Insert the response immediately after the target element." },
+  { label: "delete", detail: "Deletes target element regardless of response", documentation: "Deletes the target element on request completion, ignoring the response." },
+  { label: "none", detail: "Do not append/swap content from response", documentation: "Does not append or swap content from the response (useful for out-of-band updates)." }
+];
+
+export const HTMX_TARGET_VALUES: ReadonlyArray<{ label: string; detail: string }> = [
+  { label: "this", detail: "Target the current element" },
+  { label: "closest ", detail: "Target the closest ancestor matching CSS selector" },
+  { label: "find ", detail: "Target the first child element matching CSS selector" },
+  { label: "next", detail: "Target the next sibling element" },
+  { label: "previous", detail: "Target the previous sibling element" }
+];

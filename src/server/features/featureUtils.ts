@@ -593,10 +593,20 @@ export function resolveModelPath(
   const rootMatch = /^\s*([@#\w$]+)/.exec(body);
   if (!rootMatch || rootMatch.index === undefined) return undefined;
   const rootName = rootMatch[1];
-  const chainOffset = rootMatch.index + rootMatch[0].length;
+  let chainOffset = rootMatch.index + rootMatch[0].length;
   let rawTypeName: string | undefined = prefix === "*"
     ? findSelectedObjectType(text, expressionOffset, modelAttributes, index)
     : resolveModelType(rootName, text, expressionOffset, modelAttributes, index);
+
+  if (rootName === "T") {
+    const staticClassMatch = /^\s*\(\s*([\w$.]+)\s*\)/.exec(body.slice(chainOffset));
+    if (staticClassMatch) {
+      const classIdentifier = staticClassMatch[1];
+      chainOffset += staticClassMatch[0].length;
+      const foundClass = index.findClass(classIdentifier);
+      rawTypeName = foundClass ? (foundClass.qualifiedName || foundClass.name) : classIdentifier;
+    }
+  }
 
   if (prefix === "*") {
     const hasTarget = hasEnclosingObjectTarget(text, expressionOffset);
@@ -1095,6 +1105,15 @@ export function extractSubPaths(body: string): SubPathInfo[] {
       }
 
       let chainEnd = i;
+      let isStaticT = false;
+      if (root === "T") {
+        const tMatch = /^\s*\(\s*[\w$.]+\s*\)/.exec(maskedBody.slice(i));
+        if (tMatch) {
+          isStaticT = true;
+          i += tMatch[0].length;
+          chainEnd = i;
+        }
+      }
       while (i < maskedBody.length) {
         let lookahead = i;
         while (lookahead < maskedBody.length && /\s/.test(maskedBody[lookahead])) lookahead++;
@@ -1131,10 +1150,10 @@ export function extractSubPaths(body: string): SubPathInfo[] {
         break;
       }
 
-      if (!keywords.has(root) && !/^\d+$/.test(root)) {
+      if ((!keywords.has(root) || isStaticT) && !/^\d+$/.test(root)) {
         results.push({ subPath: body.slice(start, chainEnd), offset: start });
       }
-      i = Math.max(start + 1, start + root.length);
+      i = Math.max(start + 1, chainEnd);
     } else {
       i++;
     }
