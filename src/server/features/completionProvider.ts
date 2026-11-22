@@ -155,23 +155,49 @@ export function provideCompletions(
     const prefix = execMatch[2];
     const execObj = THYMELEAF_EXECUTION_OBJECTS[objName];
     if (execObj) {
-      return prioritizeThymeleaf(execObj.methods
-        .filter((m) => m.name.startsWith(prefix))
-        .map((m) => ({
-          label: m.name,
-          kind: CompletionItemKind.Method,
-          detail: m.returnType,
-          documentation: m.documentation,
-          textEdit: TextEdit.replace(
-            Range.create(
-              position.line,
-              Math.max(0, position.character - prefix.length),
-              position.line,
-              position.character
-            ),
-            m.name
-          )
-        })));
+      const items: CompletionItem[] = [];
+      const seenLabels = new Set<string>();
+
+      for (const m of execObj.methods) {
+        if (m.name.startsWith(prefix)) {
+          seenLabels.add(m.name);
+          items.push({
+            label: m.name,
+            kind: CompletionItemKind.Method,
+            detail: m.returnType,
+            documentation: m.documentation,
+            textEdit: TextEdit.replace(
+              Range.create(
+                position.line,
+                Math.max(0, position.character - prefix.length),
+                position.line,
+                position.character
+              ),
+              m.name
+            )
+          });
+        }
+        const propAlias = getExecutionPropertyAlias(m.name);
+        if (propAlias && propAlias.startsWith(prefix) && !seenLabels.has(propAlias)) {
+          seenLabels.add(propAlias);
+          items.push({
+            label: propAlias,
+            kind: CompletionItemKind.Property,
+            detail: m.returnType,
+            documentation: m.documentation ? `${m.documentation} (property access)` : undefined,
+            textEdit: TextEdit.replace(
+              Range.create(
+                position.line,
+                Math.max(0, position.character - prefix.length),
+                position.line,
+                position.character
+              ),
+              propAlias
+            )
+          });
+        }
+      }
+      return prioritizeThymeleaf(items);
     }
   }
 
@@ -833,4 +859,17 @@ function findSecAttributeValueContext(text: string, offset: number): string | un
     return `sec:${attributeName.slice("data-sec-".length)}`;
   }
   return attributeName.startsWith("sec:") ? attributeName : undefined;
+}
+
+function getExecutionPropertyAlias(methodName: string): string | undefined {
+  if (methodName.endsWith("()")) {
+    const raw = methodName.slice(0, -2);
+    if (raw.startsWith("get") && raw.length > 3 && raw[3] === raw[3].toUpperCase()) {
+      return raw[3].toLowerCase() + raw.slice(4);
+    }
+    if (raw.startsWith("is") && raw.length > 2 && raw[2] === raw[2].toUpperCase()) {
+      return raw[2].toLowerCase() + raw.slice(3);
+    }
+  }
+  return undefined;
 }

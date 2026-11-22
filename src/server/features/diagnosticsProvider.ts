@@ -570,7 +570,17 @@ function validateModelProperties(
         index,
         templateUri
       );
-      if (checkUndefinedVariables && resolved?.undefinedVariable) {
+      if (resolved?.missingObjectTarget) {
+        const { name, offset } = resolved.missingObjectTarget;
+        const propOffset = baseOffset + expression.start + 2 + subOffset + offset;
+        diagnostics.push({
+          range: rangeAtOffset(text, propOffset, propOffset + name.length),
+          severity: DiagnosticSeverity.Warning,
+          code: "missing-selection-target",
+          source: "Thymeleaf",
+          message: `Selection expression '*{${name}}' is used without an enclosing 'th:object' selection target.`
+        });
+      } else if (checkUndefinedVariables && resolved?.undefinedVariable) {
         const hasProjectControllers = index.controllerHandlers.length > 0;
         const hasModelAttrs = index.modelAttributesForTemplate(templateName, templateUri).size > 0;
         const hasThymesVars = findThymesVars(text).length > 0;

@@ -3882,3 +3882,140 @@ public class CategoryController {
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("supports th:fragment parameters with default values and whitespace as local variables", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-frag-params-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const templatePath = path.join(templates, "fragment.html");
+
+  try {
+    await mkdir(templates, { recursive: true });
+    await writeFile(templatePath, `<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+  <div th:fragment="siteHeader(title, showNav = true, activeTab)">
+    <h1 th:text="\${title}"></h1>
+    <nav th:if="\${showNav}">
+      <span th:text="\${activeTab}"></span>
+    </nav>
+  </div>
+</body>
+</html>`);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const templateContent = await readFile(templatePath, "utf-8");
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, templateContent);
+
+    // 1. Diagnostics: No undefined-variable warnings on fragment parameters title, showNav, activeTab
+    const diagnostics = validateDocument(doc, index, DEFAULT_SETTINGS);
+    const undefinedErrors = diagnostics.filter((d) => d.code === "undefined-variable");
+    assert.equal(undefinedErrors.length, 0, "Fragment parameters should not trigger undefined-variable warning");
+
+    // 2. Completions: Propose fragment parameters when inside the fragment
+    const completionHtml = `<div th:fragment="siteHeader(title, showNav = true, activeTab)">
+      <span th:text="\${ac`;
+    const compDoc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, completionHtml);
+    const completions = provideCompletions(compDoc, compDoc.positionAt(completionHtml.length), index);
+    assert.ok(completions.some((c) => c.label === "activeTab"), "Should propose 'activeTab' fragment parameter when typing \${ac");
+
+    const allCompletionHtml = `<div th:fragment="siteHeader(title, showNav = true, activeTab)">
+      <span th:text="\${`;
+    const allCompDoc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 2, allCompletionHtml);
+    const allCompletions = provideCompletions(allCompDoc, allCompDoc.positionAt(allCompletionHtml.length), index);
+    assert.ok(allCompletions.some((c) => c.label === "title"), "Should propose 'title' fragment parameter");
+    assert.ok(allCompletions.some((c) => c.label === "showNav"), "Should propose 'showNav' fragment parameter");
+    assert.ok(allCompletions.some((c) => c.label === "activeTab"), "Should propose 'activeTab' fragment parameter");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("supports property-style access on execution objects like #authentication.name with completion and hover", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-exec-obj-props-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const templatePath = path.join(templates, "sec.html");
+
+  try {
+    await mkdir(templates, { recursive: true });
+    await writeFile(templatePath, `<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+  <div th:text="\${#authentication.name}"></div>
+  <div th:text="\${#authentication.principal.username}"></div>
+  <div th:if="\${#authentication.authenticated}"></div>
+  <div th:text="\${#ctx.locale}"></div>
+</body>
+</html>`);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const templateContent = await readFile(templatePath, "utf-8");
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, templateContent);
+
+    // 1. Diagnostics: Zero unknown-model-property errors on execution object property access
+    const diagnostics = validateDocument(doc, index, DEFAULT_SETTINGS);
+    const propertyErrors = diagnostics.filter((d) => d.code === "unknown-model-property");
+    assert.deepEqual(propertyErrors, [], "Property-style access on #authentication and #ctx must not trigger unknown-model-property");
+
+    // 2. Completions: Typing ${#authentication.na should propose 'name' as Property
+    const compHtml = `<span th:text="\${#authentication.na`;
+    const compDoc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, compHtml);
+    const completions = provideCompletions(compDoc, compDoc.positionAt(compHtml.length), index);
+    const nameProp = completions.find((c) => c.label === "name");
+    assert.ok(nameProp, "Expected 'name' property completion on #authentication");
+    assert.equal(nameProp.detail, "String");
+
+    // 3. Hover: Hovering on 'name' in ${#authentication.name} shows return type and documentation
+    const nameOffset = templateContent.indexOf("#authentication.name") + "#authentication.".length;
+    const hover = provideHover(doc, doc.positionAt(nameOffset + 1), index);
+    assert.ok(hover, "Expected hover on #authentication.name");
+    assert.ok(hover.contents.value.includes("#authentication.name"));
+    assert.ok(hover.contents.value.includes("String"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("reports missing-selection-target diagnostic when *{property} is used without enclosing th:object", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-missing-target-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const templatePath = path.join(templates, "orphan.html");
+
+  try {
+    await mkdir(templates, { recursive: true });
+    await writeFile(templatePath, `<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+  <div>
+    <input type="text" th:field="*{name}" />
+  </div>
+</body>
+</html>`);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const templateContent = await readFile(templatePath, "utf-8");
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, templateContent);
+
+    // 1. Diagnostics must report missing-selection-target warning
+    const diagnostics = validateDocument(doc, index, DEFAULT_SETTINGS);
+    const missingTargetErrors = diagnostics.filter((d) => d.code === "missing-selection-target");
+    assert.equal(missingTargetErrors.length, 1, "Expected 1 missing-selection-target diagnostic");
+    assert.ok(missingTargetErrors[0].message.includes("without an enclosing 'th:object' selection target"));
+
+    // 2. When th:object is present, no missing-selection-target warning
+    const validContent = `<form th:object="\${user}">
+  <input type="text" th:field="*{name}" />
+</form>`;
+    const validDoc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 2, validContent);
+    const validDiagnostics = validateDocument(validDoc, index, DEFAULT_SETTINGS);
+    const validMissing = validDiagnostics.filter((d) => d.code === "missing-selection-target");
+    assert.equal(validMissing.length, 0, "No missing-selection-target when th:object is enclosing");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

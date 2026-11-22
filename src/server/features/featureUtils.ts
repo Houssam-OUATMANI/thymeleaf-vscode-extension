@@ -9,6 +9,12 @@ import { findThymeleafExpressions, maskStringLiterals } from "../../thymeleaf/ex
 import { JavaProperty } from "../javaIndexer";
 import { findThymesVars, ProjectIndex } from "../projectIndex";
 
+export function hasEnclosingObjectTarget(text: string, offset: number): boolean {
+  const allAttributes = findThymeleafAttributes(text);
+  const objectAttributes = allAttributes.filter((attr) => attr.name === "th:object");
+  return objectAttributes.some((attr) => isOffsetInsideElement(text, attr.nameStart, offset));
+}
+
 export function findSelectedObjectType(
   text: string,
   offset: number,
@@ -178,15 +184,16 @@ export function findEnclosingLocalVariables(
         const params = match[1].split(",");
         let cursor = attribute.value.indexOf("(") + 1;
         for (const rawParam of params) {
-          const trimmed = rawParam.trim();
-          if (trimmed) {
-            const paramNameOffset = attribute.value.indexOf(trimmed, cursor);
+          const paramMatch = /^\s*([\w$]+)/.exec(rawParam);
+          if (paramMatch) {
+            const paramName = paramMatch[1];
+            const paramNameOffset = attribute.value.indexOf(paramName, cursor);
             variables.push({
-              name: trimmed,
+              name: paramName,
               typeName: "java.lang.Object",
-              declarationOffset: attribute.valueStart + (paramNameOffset >= 0 ? paramNameOffset : 0)
+              declarationOffset: attribute.valueStart + (paramNameOffset >= 0 ? paramNameOffset : cursor)
             });
-            cursor = (paramNameOffset >= 0 ? paramNameOffset : cursor) + trimmed.length;
+            cursor = (paramNameOffset >= 0 ? paramNameOffset : cursor) + paramName.length;
           }
         }
       }
@@ -532,7 +539,41 @@ export interface ResolvedModelPath {
     readonly name: string;
     readonly offset: number;
   };
+  readonly missingObjectTarget?: {
+    readonly name: string;
+    readonly offset: number;
+  };
   readonly consumedLength: number;
+}
+
+export function findExecutionObjectMember(
+  execObj: { readonly methods: readonly ExecutionObjectMethod[] } | undefined,
+  name: string,
+  isMethodCall: boolean
+): ExecutionObjectMethod | undefined {
+  if (!execObj) return undefined;
+  // 1. Direct name match: "getName()" or "getName" or "contains(target)"
+  const direct = execObj.methods.find(
+    (m) => m.name === name || m.name.startsWith(`${name}(`)
+  );
+  if (direct) return direct;
+
+  // 2. If property access (not an explicit method call), support JavaBeans conventions:
+  //    e.g. "name" -> "getName()", "authenticated" -> "isAuthenticated()"
+  if (!isMethodCall) {
+    const capitalized = name.charAt(0).toUpperCase() + name.slice(1);
+    const getterPrefix = `get${capitalized}`;
+    const isGetterPrefix = `is${capitalized}`;
+    const getter = execObj.methods.find(
+      (m) =>
+        m.name === getterPrefix ||
+        m.name.startsWith(`${getterPrefix}(`) ||
+        m.name === isGetterPrefix ||
+        m.name.startsWith(`${isGetterPrefix}(`)
+    );
+    if (getter) return getter;
+  }
+  return undefined;
 }
 
 export function resolveModelPath(
@@ -556,6 +597,21 @@ export function resolveModelPath(
   let rawTypeName: string | undefined = prefix === "*"
     ? findSelectedObjectType(text, expressionOffset, modelAttributes, index)
     : resolveModelType(rootName, text, expressionOffset, modelAttributes, index);
+
+  if (prefix === "*") {
+    const hasTarget = hasEnclosingObjectTarget(text, expressionOffset);
+    if (!hasTarget) {
+      return {
+        typeName: "unknown",
+        property: undefined,
+        unresolved: undefined,
+        missingObjectTarget: { name: rootName, offset: rootMatch.index },
+        consumedLength: chainOffset
+      };
+    } else if (!rawTypeName) {
+      rawTypeName = "java.lang.Object";
+    }
+  }
 
   if (!rawTypeName && rootName.startsWith("@")) {
     const beanName = rootName.slice(1);
@@ -599,15 +655,21 @@ export function resolveModelPath(
   if (prefix === "*") {
     const property = index.findProperty(currentTypeName, rootName);
     if (!property) {
-      return {
-        typeName: currentTypeName,
-        property: undefined,
-        unresolved: { name: rootName, typeName: currentTypeName, offset: rootMatch.index },
-        consumedLength
-      };
+      if (currentTypeName === "Object" || currentTypeName === "java.lang.Object" || currentTypeName.includes("JsonNode")) {
+        currentTypeName = "java.lang.Object";
+        lastProperty = undefined;
+      } else {
+        return {
+          typeName: currentTypeName,
+          property: undefined,
+          unresolved: { name: rootName, typeName: currentTypeName, offset: rootMatch.index },
+          consumedLength
+        };
+      }
+    } else {
+      currentTypeName = property.typeName;
+      lastProperty = property;
     }
-    currentTypeName = property.typeName;
-    lastProperty = property;
   }
 
   let accessOffset = chainOffset;
@@ -655,9 +717,7 @@ export function resolveModelPath(
     if (isMethodCall) {
       if (currentTypeName.startsWith("#")) {
         const execObj = THYMELEAF_EXECUTION_OBJECTS[currentTypeName];
-        const method = execObj?.methods.find(
-          (m: ExecutionObjectMethod) => m.name === name || m.name.startsWith(`${name}(`)
-        );
+        const method = findExecutionObjectMember(execObj, name, true);
         if (method) {
           currentTypeName = method.returnType;
           lastProperty = undefined;
@@ -686,9 +746,7 @@ export function resolveModelPath(
 
     if (currentTypeName.startsWith("#")) {
       const execObj = THYMELEAF_EXECUTION_OBJECTS[currentTypeName];
-      const method = execObj?.methods.find(
-        (m: ExecutionObjectMethod) => m.name === name || m.name.startsWith(`${name}(`)
-      );
+      const method = findExecutionObjectMember(execObj, name, false);
       if (method) {
         currentTypeName = method.returnType;
         lastProperty = undefined;
@@ -1002,7 +1060,7 @@ export function isOffsetInsideElement(text: string, elementStart: number, offset
     cursor = currentTagEnd + 1;
   }
 
-  return depth > 0 && offset < text.length;
+  return depth > 0 && offset <= text.length;
 }
 export interface SubPathInfo {
   readonly subPath: string;

@@ -27,6 +27,7 @@ import {
   extractSubPaths,
   findEnclosingExpression,
   findEnclosingLocalVariables,
+  findExecutionObjectMember,
   findSelectedObjectType,
   getCollectionElementType,
   locationAt,
@@ -354,6 +355,24 @@ export function provideHover(
               range: rangeAtOffset(text, rootStart, rootEnd)
             };
           }
+        }
+      }
+    }
+
+    const target = findExpressionTargetAt(expr, text, offset);
+    if (target && target.kind === "member" && target.receiverText?.startsWith("#")) {
+      const execObj = THYMELEAF_EXECUTION_OBJECTS[target.receiverText];
+      if (execObj) {
+        const member = findExecutionObjectMember(execObj, target.name, target.isMethodCall ?? false);
+        if (member) {
+          const docPart = member.documentation ? `\n\n${member.documentation}` : "";
+          return {
+            contents: {
+              kind: "markdown",
+              value: `**${target.receiverText}.${target.name}${target.isMethodCall ? "()" : ""}**: \`${member.returnType}\`${docPart}`
+            },
+            range: target.range
+          };
         }
       }
     }
