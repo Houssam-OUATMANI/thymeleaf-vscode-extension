@@ -135,3 +135,20 @@ function readTagAttributes(
     if (quote && text[cursor] === quote) cursor += 1;
   }
 }
+
+export function detectFragmentParameters(html: string): string[] {
+  const params = new Set<string>();
+  const exprRegex = /\$\{\s*([a-zA-Z_$][\w$]*)/g;
+  let match: RegExpExecArray | null;
+  const ignored = new Set([
+    "param", "session", "application", "request", "response",
+    "T", "true", "false", "null", "empty", "this"
+  ]);
+  while ((match = exprRegex.exec(html)) !== null) {
+    const varName = match[1];
+    if (!ignored.has(varName) && !varName.startsWith("#") && !varName.startsWith("@")) {
+      params.add(varName);
+    }
+  }
+  return [...params];
+}

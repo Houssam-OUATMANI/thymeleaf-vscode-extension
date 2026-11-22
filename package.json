@@ -85,6 +85,16 @@
           },
           "description": "Template directories relative to each workspace folder."
         },
+        "thymeleaf.codeLens.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable CodeLens annotations above Spring controller methods and Thymeleaf templates."
+        },
+        "thymeleaf.gutterIcons.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable gutter icons in the editor margin linking Spring controllers and templates."
+        },
         "thymeleaf.validation.unclosedExpressions": {
           "type": "boolean",
           "default": true,
@@ -104,6 +114,16 @@
           "type": "boolean",
           "default": true,
           "description": "Report variables that are not defined in the model or enclosing local scope."
+        },
+        "thymeleaf.validation.missingRoutes": {
+          "type": "string",
+          "enum": [
+            "warning",
+            "error",
+            "ignore"
+          ],
+          "default": "warning",
+          "description": "Validation severity for unresolved Spring controller routes in @{...} links."
         }
       }
     },

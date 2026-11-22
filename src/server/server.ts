@@ -246,11 +246,13 @@ connection.onCodeAction(({ textDocument, range, context }) => {
 });
 
 connection.onCodeLens(({ textDocument }) => {
+  if (settings.codeLens?.enabled === false) return [];
   const document = documents.get(textDocument.uri);
   return document ? provideCodeLenses(document, projectIndex) : [];
 });
 
 connection.onRequest("thymeleaf/gutterDecorations", (params: { readonly uri: string; readonly languageId: string }) => {
+  if (settings.gutterIcons?.enabled === false) return [];
   return provideGutterDecorations(params.uri, params.languageId, projectIndex);
 });
 
@@ -315,17 +317,33 @@ function normalizeSettings(value: unknown): ThymeleafSettings {
   if (!isRecord(value)) return DEFAULT_SETTINGS;
   const source = isRecord(value.thymeleaf) ? value.thymeleaf : value;
   const validationValue = isRecord(source.validation) ? source.validation : {};
+  const codeLensValue = isRecord(source.codeLens) ? source.codeLens : {};
+  const gutterIconsValue = isRecord(source.gutterIcons) ? source.gutterIcons : {};
   const templateLocations = Array.isArray(source.templateLocations)
     ? source.templateLocations.filter((location): location is string => typeof location === "string")
     : DEFAULT_SETTINGS.templateLocations;
 
+  const rawMissingRoutes = validationValue.missingRoutes;
+  const missingRoutes = rawMissingRoutes === "error" || rawMissingRoutes === "warning" || rawMissingRoutes === "ignore"
+    ? rawMissingRoutes
+    : typeof rawMissingRoutes === "boolean"
+      ? (rawMissingRoutes ? "warning" : "ignore")
+      : (DEFAULT_SETTINGS.validation.missingRoutes ?? "warning");
+
   return {
     templateLocations,
+    codeLens: {
+      enabled: readBoolean(codeLensValue.enabled, true)
+    },
+    gutterIcons: {
+      enabled: readBoolean(gutterIconsValue.enabled, true)
+    },
     validation: {
       unclosedExpressions: readBoolean(validationValue.unclosedExpressions, DEFAULT_SETTINGS.validation.unclosedExpressions),
       unknownAttributes: readBoolean(validationValue.unknownAttributes, DEFAULT_SETTINGS.validation.unknownAttributes),
       unknownModelProperties: readBoolean(validationValue.unknownModelProperties, DEFAULT_SETTINGS.validation.unknownModelProperties),
-      undefinedVariables: readBoolean(validationValue.undefinedVariables, DEFAULT_SETTINGS.validation.undefinedVariables ?? true)
+      undefinedVariables: readBoolean(validationValue.undefinedVariables, DEFAULT_SETTINGS.validation.undefinedVariables ?? true),
+      missingRoutes
     }
   };
 }

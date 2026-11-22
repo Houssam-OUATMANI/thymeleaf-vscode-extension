@@ -33,21 +33,35 @@ const HTMX_ATTRIBUTE_NAMES = new Set(HTMX_ATTRIBUTES.map(({ name }) => name));
 
 export interface ThymeleafSettings {
   readonly templateLocations: readonly string[];
+  readonly codeLens?: {
+    readonly enabled: boolean;
+  };
+  readonly gutterIcons?: {
+    readonly enabled: boolean;
+  };
   readonly validation: {
     readonly unclosedExpressions: boolean;
     readonly unknownAttributes: boolean;
     readonly unknownModelProperties: boolean;
     readonly undefinedVariables?: boolean;
+    readonly missingRoutes?: "error" | "warning" | "ignore" | boolean;
   };
 }
 
 export const DEFAULT_SETTINGS: ThymeleafSettings = {
   templateLocations: ["src/main/resources/templates"],
+  codeLens: {
+    enabled: true
+  },
+  gutterIcons: {
+    enabled: true
+  },
   validation: {
     unclosedExpressions: true,
     unknownAttributes: true,
     unknownModelProperties: true,
-    undefinedVariables: true
+    undefinedVariables: true,
+    missingRoutes: "warning"
   }
 };
 
@@ -174,29 +188,37 @@ export function validateDocument(
     }
   }
 
-  for (const attribute of findThymeleafAttributes(text)) {
-    if (attribute.name !== "th:href" && attribute.name !== "th:action") continue;
-    for (const expression of findThymeleafExpressions(attribute.value)) {
-      if (expression.prefix !== "@") continue;
-      const routeValue = routePath(expression.body);
-      if (
-        !routeValue ||
-        routeValue.includes("${") ||
-        routeValue.includes("+") ||
-        routeValue.includes("'") ||
-        (attribute.name === "th:href" && !isNavigationalHref(text, attribute.valueStart)) ||
-        index.hasRoute(routeValue) ||
-        index.findStaticFile(routeValue) !== undefined
-      ) continue;
-      diagnostics.push({
-        range: rangeAtOffset(text, attribute.valueStart + expression.start, attribute.valueStart + expression.end),
-        severity: DiagnosticSeverity.Warning,
-        code: "missing-route",
-        source: "Thymeleaf",
-        message: `No indexed Spring controller route matches '${routeValue}'.`
-      });
-    }
+  const missingRoutesSetting = settings.validation.missingRoutes ?? "warning";
+  const shouldValidateRoutes = missingRoutesSetting !== "ignore" && missingRoutesSetting !== false;
 
+  if (shouldValidateRoutes) {
+    const routeSeverity = missingRoutesSetting === "error"
+      ? DiagnosticSeverity.Error
+      : DiagnosticSeverity.Warning;
+
+    for (const attribute of findThymeleafAttributes(text)) {
+      if (attribute.name !== "th:href" && attribute.name !== "th:action") continue;
+      for (const expression of findThymeleafExpressions(attribute.value)) {
+        if (expression.prefix !== "@") continue;
+        const routeValue = routePath(expression.body);
+        if (
+          !routeValue ||
+          routeValue.includes("${") ||
+          routeValue.includes("+") ||
+          routeValue.includes("'") ||
+          (attribute.name === "th:href" && !isNavigationalHref(text, attribute.valueStart)) ||
+          index.hasRoute(routeValue) ||
+          index.findStaticFile(routeValue) !== undefined
+        ) continue;
+        diagnostics.push({
+          range: rangeAtOffset(text, attribute.valueStart + expression.start, attribute.valueStart + expression.end),
+          severity: routeSeverity,
+          code: "missing-route",
+          source: "Thymeleaf",
+          message: `No indexed Spring controller route matches '${routeValue}'.`
+        });
+      }
+    }
   }
 
   if (index.hasMessageProperties()) {

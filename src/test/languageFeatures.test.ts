@@ -4,7 +4,9 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
+import { DiagnosticSeverity } from "vscode-languageserver/node";
 import { TextDocument } from "vscode-languageserver-textdocument";
+import { detectFragmentParameters } from "../thymeleaf/htmlParser";
 import {
   DEFAULT_SETTINGS,
   provideCodeActions,
@@ -4328,4 +4330,73 @@ public class CategoryController {
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test("respects thymeleaf.validation.missingRoutes severity (warning, error, ignore)", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-missing-routes-setting-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const templatePath = path.join(templates, "links.html");
+
+  try {
+    await mkdir(templates, { recursive: true });
+    await writeFile(
+      templatePath,
+      `<a th:href="@{/missing/target}">Click</a>`
+    );
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, await readFile(templatePath, "utf-8"));
+
+    // 1. Default (warning)
+    const defaultDiagnostics = validateDocument(doc, index, DEFAULT_SETTINGS);
+    const defaultMissing = defaultDiagnostics.filter((d) => d.code === "missing-route");
+    assert.equal(defaultMissing.length, 1);
+    assert.equal(defaultMissing[0].severity, DiagnosticSeverity.Warning);
+
+    // 2. Error severity
+    const errorDiagnostics = validateDocument(doc, index, {
+      ...DEFAULT_SETTINGS,
+      validation: { ...DEFAULT_SETTINGS.validation, missingRoutes: "error" }
+    });
+    const errorMissing = errorDiagnostics.filter((d) => d.code === "missing-route");
+    assert.equal(errorMissing.length, 1);
+    assert.equal(errorMissing[0].severity, DiagnosticSeverity.Error);
+
+    // 3. Ignore
+    const ignoreDiagnostics = validateDocument(doc, index, {
+      ...DEFAULT_SETTINGS,
+      validation: { ...DEFAULT_SETTINGS.validation, missingRoutes: "ignore" }
+    });
+    const ignoreMissing = ignoreDiagnostics.filter((d) => d.code === "missing-route");
+    assert.equal(ignoreMissing.length, 0, "No missing-route diagnostic when missingRoutes is 'ignore'");
+
+    // 4. False boolean
+    const falseDiagnostics = validateDocument(doc, index, {
+      ...DEFAULT_SETTINGS,
+      validation: { ...DEFAULT_SETTINGS.validation, missingRoutes: false }
+    });
+    const falseMissing = falseDiagnostics.filter((d) => d.code === "missing-route");
+    assert.equal(falseMissing.length, 0, "No missing-route diagnostic when missingRoutes is false");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("detects fragment parameters from extracted HTML snippet", () => {
+  const snippet = `<div class="card">
+    <h3 th:text="\${title}">Default title</h3>
+    <p th:text="\${user.displayName}">Name</p>
+    <span th:text="\${#strings.toUpperCase(user.role)}">Role</span>
+    <span th:text="\${@authService.current}">Auth</span>
+    <span th:text="\${param.id}">Param</span>
+  </div>`;
+
+  const params = detectFragmentParameters(snippet);
+  assert.ok(params.includes("title"), "Expected 'title' parameter");
+  assert.ok(params.includes("user"), "Expected 'user' parameter");
+  assert.ok(!params.includes("#strings"), "Should not include execution object");
+  assert.ok(!params.includes("@authService"), "Should not include spring bean");
+  assert.ok(!params.includes("param"), "Should not include implicit web variable");
 });

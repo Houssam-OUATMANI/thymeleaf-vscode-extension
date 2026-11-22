@@ -7,6 +7,7 @@ import {
   ServerOptions,
   TransportKind
 } from "vscode-languageclient/node";
+import { detectFragmentParameters } from "../thymeleaf/htmlParser";
 import { registerJavaSupport } from "./javaSupport";
 
 let languageClient: LanguageClient | undefined;
@@ -221,7 +222,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
           const trimmedSelected = selectedHtml.trim();
           const rootMatch = /^<([a-zA-Z][a-zA-Z0-9:-]*)\b[^>]*>/s.exec(trimmedSelected);
           const rootTag = rootMatch ? rootMatch[1].toLowerCase() : "th:block";
-          const fragmentDeclaration = `\n<${rootTag} th:fragment="${trimmedName}">\n${selectedHtml}\n</${rootTag}>\n`;
+          const detectedParams = detectFragmentParameters(selectedHtml);
+          const paramsDecl = detectedParams.length > 0 ? `(${detectedParams.join(", ")})` : "";
+          const paramsCall = detectedParams.length > 0
+            ? `(${detectedParams.map((p) => `${p}=\${${p}}`).join(", ")})`
+            : "";
+          const fragmentDeclaration = `\n<${rootTag} th:fragment="${trimmedName}${paramsDecl}">\n${selectedHtml}\n</${rootTag}>\n`;
 
           const destinationChoice = await vscode.window.showQuickPick(
             [
@@ -287,13 +293,13 @@ ${fragmentDeclaration}
             }
             await fs.promises.writeFile(targetFilePath, externalContent, "utf8");
 
-            const replaceText = `<${rootTag} th:replace="~{${normalizedTpl} :: ${trimmedName}}"></${rootTag}>`;
+            const replaceText = `<${rootTag} th:replace="~{${normalizedTpl} :: ${trimmedName}${paramsCall}}"></${rootTag}>`;
             await editor.edit((editBuilder) => {
               editBuilder.replace(range, replaceText);
             });
             vscode.window.showInformationMessage(`Fragment '${trimmedName}' extracted to '${normalizedTpl}.html'.`);
           } else {
-            const replaceText = `<${rootTag} th:replace="~{::${trimmedName}}"></${rootTag}>`;
+            const replaceText = `<${rootTag} th:replace="~{::${trimmedName}${paramsCall}}"></${rootTag}>`;
             const fullText = doc.getText();
             const bodyCloseIndex = fullText.lastIndexOf("</body>");
 
@@ -329,6 +335,12 @@ ${fragmentDeclaration}
     const doc = editor.document;
     if (doc.languageId !== "html" && doc.languageId !== "java") return;
 
+    const config = vscode.workspace.getConfiguration("thymeleaf", doc.uri);
+    if (!config.get<boolean>("gutterIcons.enabled", true)) {
+      editor.setDecorations(gutterDecorationType, []);
+      return;
+    }
+
     if (gutterDebounce) clearTimeout(gutterDebounce);
     gutterDebounce = setTimeout(async () => {
       try {
@@ -355,6 +367,11 @@ ${fragmentDeclaration}
     vscode.window.onDidChangeActiveTextEditor((editor) => updateGutter(editor)),
     vscode.workspace.onDidChangeTextDocument((e) => {
       if (vscode.window.activeTextEditor?.document === e.document) {
+        updateGutter(vscode.window.activeTextEditor);
+      }
+    }),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration("thymeleaf.gutterIcons.enabled")) {
         updateGutter(vscode.window.activeTextEditor);
       }
     })
