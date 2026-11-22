@@ -154,7 +154,7 @@ export interface ParsedJavaSource {
 
 export function indexJavaSources(
   sources: ReadonlyMap<string, string>,
-  cache?: Map<string, { readonly content: string; readonly parsed: ParsedJavaSource }>
+  cache?: Map<string, { readonly content: string; readonly mtimeMs?: number; readonly parsed: ParsedJavaSource }>
 ): JavaSourceIndex {
   const classes: JavaClass[] = [];
   const handlers: ControllerHandler[] = [];
@@ -168,7 +168,7 @@ export function indexJavaSources(
     let cached = cache?.get(filePath);
     if (!cached || cached.content !== source) {
       const newlyParsed = parseJavaSource(filePath, source);
-      cached = { content: source, parsed: newlyParsed };
+      cached = { content: source, mtimeMs: cached?.mtimeMs, parsed: newlyParsed };
       cache?.set(filePath, cached);
     }
     const parsed = cached.parsed;

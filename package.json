@@ -40,7 +40,7 @@
     "CHANGELOG.md",
     "LICENSE",
     "icon.png",
-    "showcase.gif",
+    "template-urls.png",
     "snippets/**",
     "syntaxes/**"
   ],
@@ -131,8 +131,9 @@
     ]
   },
   "scripts": {
+    "clean": "node -e \"const fs = require('fs'); ['dist', 'out'].forEach(d => fs.rmSync(d, { recursive: true, force: true }));\"",
     "compile": "tsc -p . && node esbuild.config.cjs",
-    "compile:prod": "tsc -p . && node esbuild.config.cjs --production",
+    "compile:prod": "npm run clean && tsc -p . && node esbuild.config.cjs --production",
     "watch": "node esbuild.config.cjs --watch",
     "test": "npm run compile && node --test out/test/**/*.test.js",
     "vscode:prepublish": "npm run compile:prod"

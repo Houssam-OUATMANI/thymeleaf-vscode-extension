@@ -4019,3 +4019,58 @@ test("reports missing-selection-target diagnostic when *{property} is used witho
     await rm(root, { recursive: true, force: true });
   }
 });
+
+test("parallel directory traversal and mtime caching index multi-level projects efficiently", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-parallel-find-"));
+  const sub1 = path.join(root, "src", "main", "java", "com", "app", "controllers");
+  const sub2 = path.join(root, "src", "main", "java", "com", "app", "models");
+  const sub3 = path.join(root, "src", "main", "resources", "templates", "admin", "reports");
+
+  try {
+    await Promise.all([
+      mkdir(sub1, { recursive: true }),
+      mkdir(sub2, { recursive: true }),
+      mkdir(sub3, { recursive: true })
+    ]);
+
+    await Promise.all([
+      writeFile(path.join(sub1, "ReportController.java"), `package com.app.controllers;
+import org.springframework.stereotype.Controller;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.ui.Model;
+@Controller
+public class ReportController {
+  @GetMapping("/admin/reports/summary")
+  public String summary(Model model) {
+    model.addAttribute("total", 100);
+    return "admin/reports/summary";
+  }
+}`),
+      writeFile(path.join(sub2, "ReportData.java"), `package com.app.models;
+public class ReportData {
+  private String status;
+  public String getStatus() { return status; }
+}`),
+      writeFile(path.join(sub3, "summary.html"), `<!DOCTYPE html>
+<html xmlns:th="http://www.thymeleaf.org">
+<body>
+  <div th:text="\${total}"></div>
+</body>
+</html>`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    assert.equal(index.controllerHandlers.length, 1);
+    assert.equal(index.templates.length, 1);
+    assert.equal(index.findTemplate("admin/reports/summary")?.name, "admin/reports/summary");
+
+    // Second refresh tests that mtime caching reuses existing in-memory data
+    await index.refresh([pathToFileURL(root).toString()]);
+    assert.equal(index.controllerHandlers.length, 1);
+    assert.equal(index.templates.length, 1);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

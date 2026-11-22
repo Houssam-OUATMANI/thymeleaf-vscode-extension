@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
@@ -99,9 +99,9 @@ export class ProjectIndex {
   private globalModelAttributePositions = new Map<string, { readonly uri: string; readonly position: SourcePosition }>();
   private springBeansByName = new Map<string, SpringBeanInfo>();
   private inferredVariableTypes = new Map<string, string>();
-  private javaSourceCache = new Map<string, { readonly content: string; readonly parsed: ParsedJavaSource }>();
-  private templateCache = new Map<string, { readonly content: string; readonly template: IndexedTemplate }>();
-  private propertiesCache = new Map<string, { readonly content: string; readonly properties: readonly IndexedMessageProperty[] }>();
+  private javaSourceCache = new Map<string, { readonly content: string; readonly mtimeMs?: number; readonly parsed: ParsedJavaSource }>();
+  private templateCache = new Map<string, { readonly content: string; readonly mtimeMs?: number; readonly template: IndexedTemplate }>();
+  private propertiesCache = new Map<string, { readonly content: string; readonly mtimeMs?: number; readonly properties: readonly IndexedMessageProperty[] }>();
 
   public get templates(): readonly IndexedTemplate[] {
     return [...this.templateByUri.values()].map((template) =>
@@ -258,22 +258,26 @@ export class ProjectIndex {
       if (key) normalizedOpenDocuments.set(key, content);
     }
 
+    const currentJavaMtimes = new Map<string, number | undefined>();
     for (const workspaceUri of workspaceUris) {
       const workspacePath = fileURLToPath(workspaceUri);
       const javaSources = new Map<string, string>();
       javaSourcesByWorkspace.push(javaSources);
       const javaFiles = await findFiles(workspacePath, ".java");
       for (const javaFile of javaFiles) {
-        javaSources.set(javaFile, await readContent(javaFile, normalizedOpenDocuments));
+        const cached = this.javaSourceCache.get(javaFile);
+        const { content, mtimeMs } = await readFileWithMtime(javaFile, normalizedOpenDocuments, cached);
+        javaSources.set(javaFile, content);
+        currentJavaMtimes.set(javaFile, mtimeMs);
       }
 
       const propertyFiles = await findFiles(workspacePath, ".properties");
       for (const propertyFile of propertyFiles) {
         const fileUri = pathToFileURL(propertyFile).toString();
-        const content = await readContent(propertyFile, normalizedOpenDocuments);
         let cached = this.propertiesCache.get(propertyFile);
-        if (!cached || cached.content !== content) {
-          cached = { content, properties: parsePropertiesFile(content, fileUri) };
+        const { content, mtimeMs, changed } = await readFileWithMtime(propertyFile, normalizedOpenDocuments, cached);
+        if (!cached || changed) {
+          cached = { content, mtimeMs, properties: parsePropertiesFile(content, fileUri) };
           this.propertiesCache.set(propertyFile, cached);
         }
         for (const item of cached.properties) {
@@ -290,12 +294,13 @@ export class ProjectIndex {
         if (!isWithin(workspacePath, templateRoot)) continue;
 
         for (const templatePath of await findFiles(templateRoot, ".html")) {
-          const content = await readContent(templatePath, normalizedOpenDocuments);
           const name = toPosix(path.relative(templateRoot, templatePath)).replace(/\.html$/i, "");
           let cached = this.templateCache.get(templatePath);
-          if (!cached || cached.content !== content) {
+          const { content, mtimeMs, changed } = await readFileWithMtime(templatePath, normalizedOpenDocuments, cached);
+          if (!cached || changed) {
             cached = {
               content,
+              mtimeMs,
               template: {
                 name,
                 uri: pathToFileURL(templatePath).toString(),
@@ -331,6 +336,12 @@ export class ProjectIndex {
     }
 
     const javaIndexes = javaSourcesByWorkspace.map((javaSources) => indexJavaSources(javaSources, this.javaSourceCache));
+    for (const [filePath, mtimeMs] of currentJavaMtimes) {
+      const entry = this.javaSourceCache.get(filePath);
+      if (entry) {
+        this.javaSourceCache.set(filePath, { ...entry, mtimeMs });
+      }
+    }
     const javaClasses = javaIndexes.flatMap(({ classes }) => classes);
     const classesByName = new Map<string, JavaClass>();
     const ambiguousClassNames = new Set<string>();
@@ -835,23 +846,55 @@ async function findFiles(root: string, extension: string): Promise<string[]> {
   }
 
   const files: string[] = [];
+  const subDirPromises: Promise<string[]>[] = [];
+
   for (const entry of entries) {
     const entryPath = path.join(root, entry.name);
     if (entry.isDirectory()) {
       if (!EXCLUDED_DIRECTORIES.has(entry.name)) {
-        files.push(...await findFiles(entryPath, extension));
+        subDirPromises.push(findFiles(entryPath, extension));
       }
     } else if (entry.isFile() && entry.name.toLowerCase().endsWith(extension)) {
       files.push(entryPath);
     }
   }
+
+  if (subDirPromises.length > 0) {
+    const subLists = await Promise.all(subDirPromises);
+    for (const subList of subLists) {
+      files.push(...subList);
+    }
+  }
+
   return files;
 }
 
-async function readContent(filePath: string, openDocuments: ReadonlyMap<string, string>): Promise<string> {
+async function readFileWithMtime(
+  filePath: string,
+  normalizedOpenDocuments: ReadonlyMap<string, string>,
+  existingCache?: { readonly content: string; readonly mtimeMs?: number }
+): Promise<{ readonly content: string; readonly mtimeMs?: number; readonly changed: boolean }> {
   const uriKey = fileUriKey(pathToFileURL(filePath).toString());
-  const openContent = uriKey ? openDocuments.get(uriKey) : undefined;
-  return openContent ?? await readFile(filePath, "utf8");
+  const openContent = uriKey ? normalizedOpenDocuments.get(uriKey) : undefined;
+  if (openContent !== undefined) {
+    const changed = !existingCache || existingCache.content !== openContent;
+    return { content: openContent, mtimeMs: undefined, changed };
+  }
+
+  let mtimeMs: number | undefined;
+  try {
+    const fileStat = await stat(filePath);
+    mtimeMs = fileStat.mtimeMs;
+    if (existingCache && existingCache.mtimeMs !== undefined && existingCache.mtimeMs === mtimeMs) {
+      return { content: existingCache.content, mtimeMs, changed: false };
+    }
+  } catch {
+    // ignore stat error, fallback to readFile
+  }
+
+  const content = await readFile(filePath, "utf8");
+  const changed = !existingCache || existingCache.content !== content;
+  return { content, mtimeMs, changed };
 }
 
 function fileUriKey(uri: string): string | undefined {
