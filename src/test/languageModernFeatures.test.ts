@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
-import { DiagnosticSeverity } from "vscode-languageserver/node";
+import { DiagnosticSeverity, Position, Range } from "vscode-languageserver/node";
 import { TextDocument } from "vscode-languageserver-textdocument";
 import { detectFragmentParameters } from "../thymeleaf/htmlParser";
 import {
@@ -13,10 +13,13 @@ import {
   validateDocument
 } from "../server/features/diagnosticsProvider";
 import { provideCompletions } from "../server/features/completionProvider";
+import { provideInlayHints } from "../server/features/inlayHintsProvider";
 import {
   provideDefinition,
   provideHover
 } from "../server/features/navigationProvider";
+import { provideSignatureHelp } from "../server/features/signatureHelpProvider";
+import { provideWorkspaceSymbols } from "../server/features/workspaceSymbolProvider";
 import { ProjectIndex } from "../server/projectIndex";
 
 // Tests for Phase 1 (complex SpEL navigation) and Phase 2 (LocationLink full-path underline)
@@ -847,5 +850,155 @@ test("detects fragment parameters from extracted HTML snippet", () => {
   assert.ok(!params.includes("#strings"), "Should not include execution object");
   assert.ok(!params.includes("@authService"), "Should not include spring bean");
   assert.ok(!params.includes("param"), "Should not include implicit web variable");
+});
+
+test("validates HTMX routes, th:src static assets, missing route params, and fragment arity", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-axe3-validation-"));
+  const javaDir = path.join(root, "src", "main", "java", "demo");
+  const templatesDir = path.join(root, "src", "main", "resources", "templates");
+  const fragmentsDir = path.join(templatesDir, "fragments");
+  const staticDir = path.join(root, "src", "main", "resources", "static", "css");
+
+  try {
+    await Promise.all([
+      mkdir(javaDir, { recursive: true }),
+      mkdir(fragmentsDir, { recursive: true }),
+      mkdir(staticDir, { recursive: true })
+    ]);
+    const controllerCode = `package demo;
+import org.springframework.stereotype.Controller;
+import org.springframework.web.bind.annotation.GetMapping;
+@Controller
+public class ItemController {
+  @GetMapping("/items")
+  public String list() { return "items"; }
+
+  @GetMapping("/items/{id}/edit")
+  public String edit() { return "items"; }
+}`;
+    const fragmentHtml = `<div th:fragment="card(user, title='Default')"></div>`;
+    const templatePath = path.join(templatesDir, "items.html");
+    const templateHtml = `<button hx-get="/items">Valid HTMX</button>
+<button hx-post="/unknown-htmx">Invalid HTMX</button>
+<link th:src="@{/css/app.css}" />
+<script th:src="@{/js/missing.js}"></script>
+<a th:href="@{/items/{id}/edit}">Missing param</a>
+<a th:href="@{/items/{id}/edit(id=1)}">Valid param</a>
+<div th:replace="~{fragments/card :: card('u', 't', 'extra')}"></div>
+<div th:replace="~{fragments/card :: card('u')}"></div>`;
+
+    await Promise.all([
+      writeFile(path.join(javaDir, "ItemController.java"), controllerCode),
+      writeFile(path.join(fragmentsDir, "card.html"), fragmentHtml),
+      writeFile(path.join(staticDir, "app.css"), "body {}"),
+      writeFile(templatePath, templateHtml)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, templateHtml);
+    const diags = validateDocument(doc, index, DEFAULT_SETTINGS);
+
+    assert.ok(diags.some((d) => d.code === "missing-route" && d.message.includes("/unknown-htmx")));
+    assert.ok(diags.some((d) => d.code === "missing-route" && d.message.includes("/js/missing.js")));
+    assert.ok(!diags.some((d) => d.code === "missing-route" && d.message.includes("/items")));
+    assert.ok(!diags.some((d) => d.code === "missing-route" && d.message.includes("/css/app.css")));
+    assert.ok(diags.some((d) => d.code === "missing-route-parameter" && d.message.includes("{id}")));
+    assert.equal(diags.filter((d) => d.code === "missing-route-parameter").length, 1);
+    assert.ok(diags.some((d) => d.code === "fragment-parameter-mismatch" && d.message.includes("got 3")));
+    assert.equal(diags.filter((d) => d.code === "fragment-parameter-mismatch").length, 1);
+
+    const missingRouteDiag = diags.find((d) => d.code === "missing-route" && d.message.includes("/unknown-htmx"));
+    assert.ok(missingRouteDiag);
+    const actions = provideCodeActions(doc, missingRouteDiag.range, [missingRouteDiag], index);
+    assert.ok(actions.some((a) => a.title.includes(`Create @GetMapping("/unknown-htmx") in ItemController.java`)));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("auto-detects spring.thymeleaf.prefix from application.properties", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-prefix-"));
+  const resDir = path.join(root, "src", "main", "resources");
+  const viewsDir = path.join(resDir, "views");
+
+  try {
+    await mkdir(viewsDir, { recursive: true });
+    await writeFile(path.join(resDir, "application.properties"), "spring.thymeleaf.prefix=classpath:/views/\n");
+    await writeFile(path.join(viewsDir, "dashboard.html"), "<p>Dashboard</p>");
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const tpl = index.findTemplate("dashboard");
+    assert.ok(tpl, "Expected dashboard template to be discovered via spring.thymeleaf.prefix");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("provides inlay hints, signature help, and workspace symbols", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-axe4-ide-"));
+  const javaDir = path.join(root, "src", "main", "java", "demo");
+  const templatesDir = path.join(root, "src", "main", "resources", "templates");
+  const resDir = path.join(root, "src", "main", "resources");
+
+  try {
+    await Promise.all([
+      mkdir(javaDir, { recursive: true }),
+      mkdir(templatesDir, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(path.join(javaDir, "Category.java"), "package demo;\npublic class Category { private String name; public String getName() { return name; } }"),
+      writeFile(path.join(javaDir, "CategoryController.java"), `package demo;
+import java.util.List;
+import org.springframework.stereotype.Controller;
+import org.springframework.ui.Model;
+import org.springframework.web.bind.annotation.GetMapping;
+@Controller
+public class CategoryController {
+  @GetMapping("/categories")
+  public String list(Model model) {
+    List<Category> categories = List.of();
+    model.addAttribute("categories", categories);
+    return "categories";
+  }
+}`),
+      writeFile(path.join(resDir, "messages.properties"), "category.title=Categories\n"),
+      writeFile(path.join(templatesDir, "card.html"), `<div th:fragment="card(user, title)"></div>`),
+      writeFile(path.join(templatesDir, "categories.html"), `<div th:each="cat : \${categories}" th:with="catName=\${cat.name}">
+  <span th:text="\${#strings.substring(catName, 0)}"></span>
+  <div th:replace="~{card :: card(cat, 'Title')}"></div>
+</div>`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const tplPath = path.join(templatesDir, "categories.html");
+    const tplUri = pathToFileURL(tplPath).toString();
+    const tplText = await readFile(tplPath, "utf8");
+    const doc = TextDocument.create(tplUri, "html", 1, tplText);
+
+    const hints = provideInlayHints(doc, Range.create(Position.create(0, 0), Position.create(10, 0)), index);
+    assert.ok(hints.some((h) => h.label === ": Category"), "Expected inlay hint ': Category' for th:each");
+
+    const sigOffset = tplText.indexOf("0)");
+    const execSig = provideSignatureHelp(doc, doc.positionAt(sigOffset), index);
+    assert.ok(execSig && execSig.signatures.length > 0, "Expected signature help for #strings.substring");
+    assert.equal(execSig.activeParameter, 1);
+
+    const fragSigOffset = tplText.indexOf("'Title'");
+    const fragSig = provideSignatureHelp(doc, doc.positionAt(fragSigOffset), index);
+    assert.ok(fragSig && fragSig.signatures[0].label === "card(user, title)");
+    assert.equal(fragSig.activeParameter, 1);
+
+    const routeSymbols = provideWorkspaceSymbols("categor", index);
+    assert.ok(routeSymbols.some((s) => s.name === "/categories"));
+    assert.ok(routeSymbols.some((s) => s.name === "category.title"));
+
+    const fragSymbols = provideWorkspaceSymbols("card", index);
+    assert.ok(fragSymbols.some((s) => s.name === "card :: card"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 

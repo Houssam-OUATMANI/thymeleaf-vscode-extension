@@ -39,6 +39,9 @@ export interface ThymeleafSettings {
   readonly gutterIcons?: {
     readonly enabled: boolean;
   };
+  readonly inlayHints?: {
+    readonly enabled: boolean;
+  };
   readonly validation: {
     readonly unclosedExpressions: boolean;
     readonly unknownAttributes: boolean;
@@ -54,6 +57,9 @@ export const DEFAULT_SETTINGS: ThymeleafSettings = {
     enabled: true
   },
   gutterIcons: {
+    enabled: true
+  },
+  inlayHints: {
     enabled: true
   },
   validation: {
@@ -176,7 +182,10 @@ export function validateDocument(
         continue;
       }
       const normalizedFragment = fragmentName?.split("(", 1)[0]?.trim();
-      if (normalizedFragment && !target.fragments.some(({ name }) => name === normalizedFragment)) {
+      const targetFragment = normalizedFragment
+        ? target.fragments.find(({ name }) => name === normalizedFragment)
+        : undefined;
+      if (normalizedFragment && !targetFragment) {
         diagnostics.push({
           range: expressionRange,
           severity: DiagnosticSeverity.Error,
@@ -184,6 +193,29 @@ export function validateDocument(
           source: "Thymeleaf",
           message: `Fragment '${normalizedFragment}' was not found in template '${target.name}'.`
         });
+      } else if (
+        targetFragment?.parameters &&
+        fragmentName &&
+        fragmentName.includes("(")
+      ) {
+        const openParen = fragmentName.indexOf("(");
+        const closeParen = fragmentName.lastIndexOf(")");
+        const argsBody = closeParen > openParen
+          ? fragmentName.slice(openParen + 1, closeParen).trim()
+          : "";
+        const argCount = argsBody ? splitTopLevelArgs(argsBody).length : 0;
+        const minArgs = targetFragment.requiredParameterCount ?? targetFragment.parameters.length;
+        const maxArgs = targetFragment.parameters.length;
+        if (argCount < minArgs || argCount > maxArgs) {
+          const expectedLabel = minArgs === maxArgs ? `${maxArgs}` : `${minArgs}..${maxArgs}`;
+          diagnostics.push({
+            range: expressionRange,
+            severity: DiagnosticSeverity.Warning,
+            code: "fragment-parameter-mismatch",
+            source: "Thymeleaf",
+            message: `Fragment '${normalizedFragment}' expects ${expectedLabel} parameter(s), but got ${argCount}.`
+          });
+        }
       }
     }
   }
@@ -195,12 +227,63 @@ export function validateDocument(
     const routeSeverity = missingRoutesSetting === "error"
       ? DiagnosticSeverity.Error
       : DiagnosticSeverity.Warning;
+    const htmxRouteAttrs = new Set(["hx-get", "hx-post", "hx-put", "hx-delete", "hx-patch"]);
 
     for (const attribute of findThymeleafAttributes(text)) {
-      if (attribute.name !== "th:href" && attribute.name !== "th:action") continue;
+      if (htmxRouteAttrs.has(attribute.name)) {
+        const rawRoute = attribute.value.trim();
+        if (
+          rawRoute.startsWith("/") &&
+          !rawRoute.includes("${") &&
+          !rawRoute.includes("@{") &&
+          !rawRoute.includes("{") &&
+          !rawRoute.includes("+") &&
+          !index.hasRoute(rawRoute) &&
+          index.findStaticFile(rawRoute) === undefined
+        ) {
+          diagnostics.push({
+            range: rangeAtOffset(text, attribute.valueStart, attribute.valueStart + attribute.value.length),
+            severity: routeSeverity,
+            code: "missing-route",
+            source: "Thymeleaf",
+            message: `No indexed Spring controller route matches '${rawRoute}'.`
+          });
+        }
+        continue;
+      }
+
+      if (attribute.name !== "th:href" && attribute.name !== "th:action" && attribute.name !== "th:src") continue;
       for (const expression of findThymeleafExpressions(attribute.value)) {
         if (expression.prefix !== "@") continue;
+        const exprRange = rangeAtOffset(text, attribute.valueStart + expression.start, attribute.valueStart + expression.end);
         const routeValue = routePath(expression.body);
+        if (
+          routeValue &&
+          !routeValue.includes("${") &&
+          !routeValue.includes("+") &&
+          !routeValue.includes("'")
+        ) {
+          const pathOnly = expression.body.trim().split("(", 1)[0].trim();
+          const pathParams = [...pathOnly.matchAll(/\{([a-zA-Z_$][\w$]*)\}/g)].map((m) => m[1]);
+          if (pathParams.length > 0) {
+            const parenIdx = expression.body.indexOf("(");
+            const paramsSection = parenIdx >= 0 ? expression.body.slice(parenIdx + 1) : "";
+            const providedParams = new Set(
+              [...paramsSection.matchAll(/(?:^|,)\s*([a-zA-Z_$][\w$]*)\s*=/g)].map((m) => m[1])
+            );
+            for (const pathParam of pathParams) {
+              if (!providedParams.has(pathParam)) {
+                diagnostics.push({
+                  range: exprRange,
+                  severity: DiagnosticSeverity.Warning,
+                  code: "missing-route-parameter",
+                  source: "Thymeleaf",
+                  message: `Route path parameter '{${pathParam}}' is not provided in link parameters.`
+                });
+              }
+            }
+          }
+        }
         if (
           !routeValue ||
           routeValue.includes("${") ||
@@ -211,7 +294,7 @@ export function validateDocument(
           index.findStaticFile(routeValue) !== undefined
         ) continue;
         diagnostics.push({
-          range: rangeAtOffset(text, attribute.valueStart + expression.start, attribute.valueStart + expression.end),
+          range: exprRange,
           severity: routeSeverity,
           code: "missing-route",
           source: "Thymeleaf",
@@ -454,6 +537,47 @@ export function provideCodeActions(
               }
             }
           });
+        }
+      }
+    } else if (diagnostic.code === "missing-route" && rangesOverlap(diagnostic.range, range)) {
+      const match = /No indexed Spring controller route matches '([^']+)'/.exec(diagnostic.message);
+      if (match) {
+        const route = match[1];
+        const currentTemplate = index.findTemplateByUri(document.uri);
+        const preferredHandlers = currentTemplate
+          ? index.getHandlersForTemplate(currentTemplate.name, document.uri)
+          : [];
+        const targetHandler = preferredHandlers.find((h) => h.uri.startsWith("file:"))
+          ?? index.controllerHandlers.find((h) => h.uri.startsWith("file:"));
+        if (targetHandler) {
+          const javaSource = index.getJavaSource(targetHandler.uri);
+          const closingBrace = javaSource ? javaSource.lastIndexOf("}") : -1;
+          if (javaSource && closingBrace >= 0) {
+            const insertPos = positionAtOffset(javaSource, closingBrace);
+            const methodSlug = route
+              .replace(/\{[^}]+\}/g, "")
+              .split("/")
+              .filter(Boolean)
+              .map((seg, i) => {
+                const clean = seg.replace(/[^a-zA-Z0-9]/g, "");
+                if (!clean) return "";
+                return i === 0 ? clean.toLowerCase() : clean[0].toUpperCase() + clean.slice(1).toLowerCase();
+              })
+              .join("") || "handleRoute";
+            const viewName = currentTemplate?.name ?? "index";
+            const stub = `\n    @GetMapping("${route}")\n    public String ${methodSlug}() {\n        return "${viewName}";\n    }\n`;
+            const controllerName = targetHandler.ownerType.split(".").at(-1) ?? "Controller";
+            actions.push({
+              title: `Create @GetMapping("${route}") in ${controllerName}.java`,
+              kind: CodeActionKind.QuickFix,
+              diagnostics: [diagnostic],
+              edit: {
+                changes: {
+                  [targetHandler.uri]: [TextEdit.insert(insertPos, stub)]
+                }
+              }
+            });
+          }
         }
       }
     }
@@ -776,4 +900,34 @@ function positionAtOffset(text: string, offset: number): Position {
   const line = lines.length - 1;
   const character = lines[line].length;
   return Position.create(line, character);
+}
+
+function splitTopLevelArgs(value: string): string[] {
+  const args: string[] = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let quote: "'" | '"' | undefined;
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i];
+    if (quote) {
+      if (ch === quote && value[i - 1] !== "\\") quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"') quote = ch;
+    else if (ch === "(") parenDepth += 1;
+    else if (ch === ")") parenDepth -= 1;
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth -= 1;
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth -= 1;
+    else if (ch === "," && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      args.push(value.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = value.slice(start).trim();
+  if (tail) args.push(tail);
+  return args;
 }

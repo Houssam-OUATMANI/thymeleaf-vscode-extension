@@ -95,6 +95,11 @@
           "default": true,
           "description": "Enable gutter icons in the editor margin linking Spring controllers and templates."
         },
+        "thymeleaf.inlayHints.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Display inferred Java type inlay hints for th:each and th:with local variables."
+        },
         "thymeleaf.validation.unclosedExpressions": {
           "type": "boolean",
           "default": true,

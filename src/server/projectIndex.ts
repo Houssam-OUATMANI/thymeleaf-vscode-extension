@@ -22,6 +22,8 @@ import { findThymeleafAttributes } from "../thymeleaf/htmlParser";
 export interface IndexedFragment {
   readonly name: string;
   readonly position: SourcePosition;
+  readonly parameters?: readonly string[];
+  readonly requiredParameterCount?: number;
 }
 
 export interface IndexedThymesVar {
@@ -272,14 +274,21 @@ export class ProjectIndex {
         currentJavaMtimes.set(javaFile, mtimeMs);
       }
 
-      const propertyFiles = await findFiles(workspacePath, ".properties");
-      for (const propertyFile of propertyFiles) {
+      const detectedLocations = new Set(templateLocations);
+      for (const propertyFile of await findFiles(workspacePath, ".properties")) {
         const fileUri = pathToFileURL(propertyFile).toString();
         let cached = this.propertiesCache.get(propertyFile);
         const { content, mtimeMs, changed } = await readFileWithMtime(propertyFile, normalizedOpenDocuments, cached);
         if (!cached || changed) {
           cached = { content, mtimeMs, properties: parsePropertiesFile(content, fileUri) };
           this.propertiesCache.set(propertyFile, cached);
+        }
+        if (path.basename(propertyFile).startsWith("application")) {
+          const prefixProp = cached.properties.find((p) => p.key === "spring.thymeleaf.prefix");
+          if (prefixProp) {
+            const resolved = resolveSpringThymeleafPrefix(prefixProp.value);
+            if (resolved) detectedLocations.add(resolved);
+          }
         }
         for (const item of cached.properties) {
           const list = messagesByKey.get(item.key) ?? [];
@@ -288,7 +297,22 @@ export class ProjectIndex {
         }
       }
 
-      for (const configuredLocation of templateLocations) {
+      for (const yamlName of ["application.yml", "application.yaml"]) {
+        const yamlPath = path.join(workspacePath, "src", "main", "resources", yamlName);
+        try {
+          const yamlContent = normalizedOpenDocuments.get(fileUriKey(pathToFileURL(yamlPath).toString()) ?? "")
+            ?? await readFile(yamlPath, "utf8");
+          const prefixMatch = /^\s*thymeleaf\s*:[\s\S]*?^\s*prefix\s*:\s*['"]?([^\s'"#]+)['"]?/m.exec(yamlContent);
+          if (prefixMatch?.[1]) {
+            const resolved = resolveSpringThymeleafPrefix(prefixMatch[1]);
+            if (resolved) detectedLocations.add(resolved);
+          }
+        } catch {
+          // No YAML config at this path
+        }
+      }
+
+      for (const configuredLocation of detectedLocations) {
         const relativeLocation = configuredLocation.replaceAll("\\", "/").replace(/^\/+|\/+$/g, "");
         if (!relativeLocation) continue;
         const templateRoot = path.resolve(workspacePath, relativeLocation);
@@ -974,16 +998,42 @@ function findFragments(content: string): IndexedFragment[] {
   for (const attribute of findThymeleafAttributes(content)) {
     if (attribute.name !== "th:fragment" && attribute.name !== "layout:fragment") continue;
     const rawName = attribute.value.trim();
-    const name = rawName?.split("(", 1)[0]?.trim();
+    const parenIdx = rawName.indexOf("(");
+    const name = (parenIdx >= 0 ? rawName.slice(0, parenIdx) : rawName).trim();
     if (!name) continue;
+    let parameters: string[] | undefined;
+    let requiredParameterCount: number | undefined;
+    if (parenIdx >= 0) {
+      const closeIdx = rawName.lastIndexOf(")");
+      const paramsRaw = closeIdx > parenIdx ? rawName.slice(parenIdx + 1, closeIdx) : rawName.slice(parenIdx + 1);
+      const parsed = paramsRaw
+        .split(",")
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+      parameters = parsed.map((p) => p.split("=", 1)[0].trim()).filter((p) => p.length > 0);
+      requiredParameterCount = parsed.filter((p) => !p.includes("=")).length;
+    }
     const before = content.slice(0, attribute.nameStart);
     const lines = before.split("\n");
     fragments.push({
       name,
-      position: { line: lines.length - 1, character: lines.at(-1)?.length ?? 0 }
+      position: { line: lines.length - 1, character: lines.at(-1)?.length ?? 0 },
+      ...(parameters !== undefined && { parameters, requiredParameterCount })
     });
   }
   return fragments;
+}
+
+function resolveSpringThymeleafPrefix(rawPrefix: string): string | undefined {
+  let cleaned = rawPrefix.trim().replaceAll("\\", "/");
+  if (!cleaned) return undefined;
+  if (cleaned.startsWith("classpath:/")) {
+    cleaned = `src/main/resources/${cleaned.slice("classpath:/".length)}`;
+  } else if (cleaned.startsWith("classpath:")) {
+    cleaned = `src/main/resources/${cleaned.slice("classpath:".length)}`;
+  }
+  cleaned = cleaned.replace(/^\/+|\/+$/g, "");
+  return cleaned || undefined;
 }
 
 export function findThymesVars(content: string): IndexedThymesVar[] {

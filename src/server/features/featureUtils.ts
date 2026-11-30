@@ -811,7 +811,7 @@ function readBalancedParentheses(text: string, openIndex: number): number {
   return -1;
 }
 
-function splitVariableAssignments(
+export function splitVariableAssignments(
   value: string
 ): { readonly name: string; readonly expr: string; readonly nameOffset: number }[] {
   const result: { name: string; expr: string; nameOffset: number }[] = [];

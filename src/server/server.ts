@@ -36,6 +36,9 @@ import {
   SEMANTIC_TOKEN_TYPES
 } from "./features/semanticTokensProvider";
 import { provideCodeLenses, provideGutterDecorations } from "./features/codeLensProvider";
+import { provideInlayHints } from "./features/inlayHintsProvider";
+import { provideSignatureHelp } from "./features/signatureHelpProvider";
+import { provideWorkspaceSymbols } from "./features/workspaceSymbolProvider";
 import { CompilerJavaType, ProjectIndex } from "./projectIndex";
 import { JavaInferredVariableType } from "./javaIndexer";
 
@@ -69,6 +72,11 @@ connection.onInitialize((params: InitializeParams): InitializeResult => {
       referencesProvider: true,
       documentHighlightProvider: true,
       hoverProvider: true,
+      signatureHelpProvider: {
+        triggerCharacters: ["(", ","]
+      },
+      inlayHintProvider: true,
+      workspaceSymbolProvider: true,
       codeActionProvider: {
         codeActionKinds: [CodeActionKind.QuickFix, CodeActionKind.RefactorExtract]
       },
@@ -273,6 +281,21 @@ connection.languages.semanticTokens.on(({ textDocument }) => {
   return document ? provideSemanticTokens(document, projectIndex) : { data: [] };
 });
 
+connection.languages.inlayHint.on(({ textDocument, range }) => {
+  if (settings.inlayHints?.enabled === false) return [];
+  const document = documents.get(textDocument.uri);
+  return document ? provideInlayHints(document, range, projectIndex) : [];
+});
+
+connection.onSignatureHelp(({ textDocument, position }) => {
+  const document = documents.get(textDocument.uri);
+  return document ? provideSignatureHelp(document, position, projectIndex) : undefined;
+});
+
+connection.onWorkspaceSymbol(({ query }) => {
+  return provideWorkspaceSymbols(query, projectIndex);
+});
+
 documents.listen(connection);
 connection.listen();
 
@@ -343,6 +366,7 @@ function normalizeSettings(value: unknown): ThymeleafSettings {
   const validationValue = isRecord(source.validation) ? source.validation : {};
   const codeLensValue = isRecord(source.codeLens) ? source.codeLens : {};
   const gutterIconsValue = isRecord(source.gutterIcons) ? source.gutterIcons : {};
+  const inlayHintsValue = isRecord(source.inlayHints) ? source.inlayHints : {};
   const templateLocations = Array.isArray(source.templateLocations)
     ? source.templateLocations.filter((location): location is string => typeof location === "string")
     : DEFAULT_SETTINGS.templateLocations;
@@ -361,6 +385,9 @@ function normalizeSettings(value: unknown): ThymeleafSettings {
     },
     gutterIcons: {
       enabled: readBoolean(gutterIconsValue.enabled, true)
+    },
+    inlayHints: {
+      enabled: readBoolean(inlayHintsValue.enabled, true)
     },
     validation: {
       unclosedExpressions: readBoolean(validationValue.unclosedExpressions, DEFAULT_SETTINGS.validation.unclosedExpressions),
