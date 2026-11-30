@@ -152,10 +152,12 @@
   },
   "scripts": {
     "clean": "node -e \"const fs = require('fs'); ['dist', 'out'].forEach(d => fs.rmSync(d, { recursive: true, force: true }));\"",
+    "typecheck": "tsc --noEmit",
     "compile": "tsc -p . && node esbuild.config.cjs",
     "compile:prod": "npm run clean && tsc -p . && node esbuild.config.cjs --production",
     "watch": "node esbuild.config.cjs --watch",
     "test": "npm run compile && node --test out/test/**/*.test.js",
+    "check": "npm run typecheck && npm test",
     "vscode:prepublish": "npm run compile:prod"
   },
   "devDependencies": {

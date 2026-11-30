@@ -48,6 +48,7 @@ let settings: ThymeleafSettings = DEFAULT_SETTINGS;
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
 let refreshQueue: Promise<void> = Promise.resolve();
 let javaVariableReferenceVersion = 0;
+const diagnosticTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 connection.onInitialize((params: InitializeParams): InitializeResult => {
   workspaceUris = (params.workspaceFolders ?? [])
@@ -133,14 +134,25 @@ documents.onDidChangeContent(({ document }) => {
   ) {
     scheduleIndexRefresh();
   }
-  validateAndPublish(document);
+  scheduleDiagnostics(document);
 });
 
-documents.onDidSave(() => {
+documents.onDidSave(({ document }) => {
+  const pending = diagnosticTimers.get(document.uri);
+  if (pending) {
+    clearTimeout(pending);
+    diagnosticTimers.delete(document.uri);
+  }
+  validateAndPublish(document);
   scheduleIndexRefresh();
 });
 
 documents.onDidClose(({ document }) => {
+  const pending = diagnosticTimers.get(document.uri);
+  if (pending) {
+    clearTimeout(pending);
+    diagnosticTimers.delete(document.uri);
+  }
   connection.sendDiagnostics({ uri: document.uri, diagnostics: [] });
   if (document.languageId === "html") projectIndex.closeOpenTemplate(document.uri);
 });
@@ -295,6 +307,16 @@ function refreshProjectIndex(): Promise<void> {
   return refresh;
 }
 
+function scheduleDiagnostics(document: TextDocument): void {
+  const existing = diagnosticTimers.get(document.uri);
+  if (existing) clearTimeout(existing);
+  diagnosticTimers.set(document.uri, setTimeout(() => {
+    diagnosticTimers.delete(document.uri);
+    const latest = documents.get(document.uri);
+    if (latest) validateAndPublish(latest);
+  }, 150));
+}
+
 function validateAndPublish(document: TextDocument): void {
   if (document.languageId === "html") {
     connection.sendDiagnostics({
@@ -310,6 +332,8 @@ function validateAndPublish(document: TextDocument): void {
 }
 
 function publishAllDiagnostics(): void {
+  for (const timer of diagnosticTimers.values()) clearTimeout(timer);
+  diagnosticTimers.clear();
   for (const document of documents.all()) validateAndPublish(document);
 }
 

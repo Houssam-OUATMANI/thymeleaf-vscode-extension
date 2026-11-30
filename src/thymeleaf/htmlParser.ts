@@ -5,10 +5,35 @@ export interface ThymeleafHtmlAttribute {
   readonly nameEnd: number;
   readonly value: string;
   readonly valueStart: number;
+  readonly elementStart?: number;
+  readonly elementEnd?: number;
 }
 
-export function findThymeleafAttributes(text: string): ThymeleafHtmlAttribute[] {
-  const attributes: ThymeleafHtmlAttribute[] = [];
+interface MutableThymeleafHtmlAttribute {
+  readonly name: string;
+  readonly sourceName: string;
+  readonly nameStart: number;
+  readonly nameEnd: number;
+  readonly value: string;
+  readonly valueStart: number;
+  elementStart?: number;
+  elementEnd?: number;
+}
+
+const MAX_ATTRIBUTE_CACHE_SIZE = 32;
+const htmlAttributesCache = new Map<string, readonly ThymeleafHtmlAttribute[]>();
+
+export function findThymeleafAttributes(text: string): readonly ThymeleafHtmlAttribute[] {
+  const cached = htmlAttributesCache.get(text);
+  if (cached) {
+    // Refresh LRU order
+    htmlAttributesCache.delete(text);
+    htmlAttributesCache.set(text, cached);
+    return cached;
+  }
+
+  const attributes: MutableThymeleafHtmlAttribute[] = [];
+  const openTagStack: { readonly tagName: string; readonly attributes: MutableThymeleafHtmlAttribute[] }[] = [];
   let cursor = 0;
 
   while (cursor < text.length) {
@@ -22,15 +47,46 @@ export function findThymeleafAttributes(text: string): ThymeleafHtmlAttribute[] 
     }
 
     const nextCharacter = text[openingTag + 1];
-    if (!nextCharacter || nextCharacter === "/" || nextCharacter === "!" || nextCharacter === "?") {
+    if (!nextCharacter || nextCharacter === "!" || nextCharacter === "?") {
       cursor = openingTag + 1;
       continue;
     }
 
     const tagEnd = findTagEnd(text, openingTag + 1);
     if (tagEnd < 0) break;
+
+    if (nextCharacter === "/") {
+      const closingName = readTagName(text, openingTag + 2, tagEnd).toLowerCase();
+      if (closingName) {
+        for (let i = openTagStack.length - 1; i >= 0; i -= 1) {
+          if (openTagStack[i].tagName === closingName) {
+            const [closed] = openTagStack.splice(i, 1);
+            for (const attr of closed.attributes) {
+              attr.elementEnd = tagEnd;
+            }
+            break;
+          }
+        }
+      }
+      cursor = tagEnd + 1;
+      continue;
+    }
+
+    const tagStartIndex = attributes.length;
     readTagAttributes(text, openingTag + 1, tagEnd, attributes);
     const tagName = readTagName(text, openingTag + 1, tagEnd).toLowerCase();
+    const isSelfClosing = /\/\s*$/.test(text.slice(openingTag + 1, tagEnd)) || isVoidElement(tagName);
+    const tagAttributes = attributes.slice(tagStartIndex);
+    for (const attr of tagAttributes) {
+      attr.elementStart = openingTag;
+      if (isSelfClosing) {
+        attr.elementEnd = tagEnd;
+      }
+    }
+    if (!isSelfClosing && tagName && (tagAttributes.length > 0 || openTagStack.length > 0)) {
+      openTagStack.push({ tagName, attributes: tagAttributes });
+    }
+
     cursor = tagEnd + 1;
     if (tagName === "script" || tagName === "style") {
       const closingTag = text.toLowerCase().indexOf(`</${tagName}`, cursor);
@@ -39,6 +95,18 @@ export function findThymeleafAttributes(text: string): ThymeleafHtmlAttribute[] 
       cursor = closingEnd < 0 ? text.length : closingEnd + 1;
     }
   }
+
+  for (const unclosed of openTagStack) {
+    for (const attr of unclosed.attributes) {
+      attr.elementEnd = text.length;
+    }
+  }
+
+  if (htmlAttributesCache.size >= MAX_ATTRIBUTE_CACHE_SIZE) {
+    const oldestKey = htmlAttributesCache.keys().next().value;
+    if (oldestKey !== undefined) htmlAttributesCache.delete(oldestKey);
+  }
+  htmlAttributesCache.set(text, attributes);
 
   return attributes;
 }

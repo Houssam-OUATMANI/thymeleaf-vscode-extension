@@ -3,16 +3,50 @@ import {
   findTagEnd,
   findThymeleafAttributes,
   isVoidElement,
-  readTagName
+  readTagName,
+  ThymeleafHtmlAttribute
 } from "../../thymeleaf/htmlParser";
 import { findThymeleafExpressions, maskStringLiterals } from "../../thymeleaf/expressions";
 import { JavaProperty } from "../javaIndexer";
 import { findThymesVars, ProjectIndex } from "../projectIndex";
 
+function isOffsetInsideAttributeElement(
+  attribute: ThymeleafHtmlAttribute,
+  text: string,
+  offset: number
+): boolean {
+  if (attribute.elementStart !== undefined && attribute.elementEnd !== undefined) {
+    return offset >= attribute.elementStart && offset <= attribute.elementEnd;
+  }
+  return isOffsetInsideElement(text, attribute.nameStart, offset);
+}
+
+export function resolveSimplePropertyChainType(
+  expressionBody: string,
+  modelAttributes: ReadonlyMap<string, string>,
+  index?: ProjectIndex
+): string | undefined {
+  const parts = expressionBody.trim().split(".");
+  const root = parts[0];
+  let currentType = root ? modelAttributes.get(root) : undefined;
+  if (index && currentType) {
+    for (let i = 1; i < parts.length; i += 1) {
+      const cleanProp = parts[i].replace(/\(\)$/, "");
+      const property = index.findProperty(currentType, cleanProp);
+      if (!property) {
+        return undefined;
+      }
+      currentType = property.typeName;
+    }
+  }
+  return currentType;
+}
+
 export function hasEnclosingObjectTarget(text: string, offset: number): boolean {
   const allAttributes = findThymeleafAttributes(text);
-  const objectAttributes = allAttributes.filter((attr) => attr.name === "th:object");
-  return objectAttributes.some((attr) => isOffsetInsideElement(text, attr.nameStart, offset));
+  return allAttributes.some(
+    (attr) => attr.name === "th:object" && isOffsetInsideAttributeElement(attr, text, offset)
+  );
 }
 
 export function findSelectedObjectType(
@@ -22,9 +56,8 @@ export function findSelectedObjectType(
   index?: ProjectIndex
 ): string | undefined {
   const allAttributes = findThymeleafAttributes(text);
-  const objectAttributes = allAttributes.filter((attr) => attr.name === "th:object");
-  const enclosing = objectAttributes.filter((attr) =>
-    isOffsetInsideElement(text, attr.nameStart, offset)
+  const enclosing = allAttributes.filter(
+    (attr) => attr.name === "th:object" && isOffsetInsideAttributeElement(attr, text, offset)
   );
   if (enclosing.length === 0) return undefined;
 
@@ -32,21 +65,7 @@ export function findSelectedObjectType(
   const expr = findThymeleafExpressions(innermost.value)[0];
   if (!expr) return undefined;
 
-  const parts = expr.body.trim().split(".");
-  const root = parts[0];
-  let currentType = root ? modelAttributes.get(root) : undefined;
-  if (index && currentType) {
-    for (let i = 1; i < parts.length; i += 1) {
-      const cleanProp = parts[i].replace(/\(\)$/, "");
-      const prop = index.findProperty(currentType, cleanProp);
-      if (!prop) {
-        currentType = undefined;
-        break;
-      }
-      currentType = prop.typeName;
-    }
-  }
-  return currentType;
+  return resolveSimplePropertyChainType(expr.body, modelAttributes, index);
 }
 
 export function isMapType(typeName: string): boolean {
@@ -99,7 +118,7 @@ export function findEnclosingLocalVariables(
   const variables: LoopVariableInfo[] = [];
 
   for (const attribute of findThymeleafAttributes(text)) {
-    if (!isOffsetInsideElement(text, attribute.nameStart, offset)) continue;
+    if (!isOffsetInsideAttributeElement(attribute, text, offset)) continue;
 
     if (attribute.name === "th:each") {
       const iteration = /^\s*([\w$]+)\s*(?:,\s*([\w$]+)\s*)?:\s*([\s\S]+)$/.exec(attribute.value);
@@ -115,20 +134,8 @@ export function findEnclosingLocalVariables(
         if (sourceExpression.body.includes("#numbers.sequence")) {
           typeName = "java.lang.Integer";
         } else {
-          const [root, ...properties] = sourceExpression.body.trim().split(".");
-          let currentType: string | undefined = root ? modelAttributes.get(root) : undefined;
-          if (currentType) {
-            for (const propertyName of properties) {
-              const cleanProp = propertyName.replace(/\(\)$/, "");
-              const property = index.findProperty(currentType, cleanProp);
-              if (!property) {
-                currentType = undefined;
-                break;
-              }
-              currentType = property.typeName;
-            }
-            if (currentType) typeName = getCollectionElementType(currentType);
-          }
+          const resolvedType = resolveSimplePropertyChainType(sourceExpression.body, modelAttributes, index);
+          if (resolvedType) typeName = getCollectionElementType(resolvedType);
         }
       }
       variables.push({ name: loopVar, typeName, declarationOffset: loopVarOffset });
@@ -149,20 +156,8 @@ export function findEnclosingLocalVariables(
           ({ prefix }) => prefix === "$" || prefix === "*"
         );
         if (innerExpr) {
-          const [root, ...properties] = innerExpr.body.trim().split(".");
-          let currentType: string | undefined = root ? modelAttributes.get(root) : undefined;
-          if (currentType) {
-            for (const propertyName of properties) {
-              const cleanProp = propertyName.replace(/\(\)$/, "");
-              const property = index.findProperty(currentType, cleanProp);
-              if (!property) {
-                currentType = undefined;
-                break;
-              }
-              currentType = property.typeName;
-            }
-            if (currentType) typeName = currentType;
-          }
+          const resolvedType = resolveSimplePropertyChainType(innerExpr.body, modelAttributes, index);
+          if (resolvedType) typeName = resolvedType;
         } else if (varExpr === "true" || varExpr === "false") {
           typeName = "boolean";
         } else if (/^\d+$/.test(varExpr)) {

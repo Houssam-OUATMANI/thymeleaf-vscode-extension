@@ -371,9 +371,10 @@ export class ProjectIndex {
     this.handlers = this.sourceHandlers;
     this.securityRoutes = [...new Set(javaIndexes.flatMap(({ securityRoutes }) => securityRoutes))];
     this.typeReferences = javaIndexes.flatMap(({ typeReferences }) => typeReferences);
-    this.inferredVariableTypes.clear();
-    this.compilerTypes.clear();
-    this.ambiguousCompilerAliases.clear();
+    const validVarKeys = new Set(this.javaVariableReferences.map(variableReferenceKey));
+    for (const key of this.inferredVariableTypes.keys()) {
+      if (!validVarKeys.has(key)) this.inferredVariableTypes.delete(key);
+    }
     this.staticFiles = staticFiles;
 
     const globalModelAttributes = new Map<string, string>();
@@ -387,6 +388,9 @@ export class ProjectIndex {
     this.globalModelAttributes = globalModelAttributes;
     this.globalModelAttributePositions = globalModelAttributePositions;
     this.springBeansByName = springBeansByName;
+    if (this.inferredVariableTypes.size > 0) {
+      this.refreshHandlerModelTypes();
+    }
   }
 
   public findSpringBean(name: string): SpringBeanInfo | undefined {

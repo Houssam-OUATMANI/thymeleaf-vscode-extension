@@ -1,0 +1,1787 @@
+import { strict as assert } from "node:assert";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
+import { pathToFileURL } from "node:url";
+import { test } from "node:test";
+import { TextDocument } from "vscode-languageserver-textdocument";
+import {
+  DEFAULT_SETTINGS,
+  validateDocument
+} from "../server/features/diagnosticsProvider";
+import { provideCompletions } from "../server/features/completionProvider";
+import {
+  provideSemanticTokens,
+  SEMANTIC_TOKEN_TYPES
+} from "../server/features/semanticTokensProvider";
+import { provideDocumentHighlights } from "../server/features/documentHighlightProvider";
+import {
+  provideDefinition,
+  provideHover,
+  provideTypeDefinition,
+  provideReferences,
+  prepareThymeleafRename,
+  provideThymeleafRenameEdits
+} from "../server/features/navigationProvider";
+import { findEnclosingLoopVariables } from "../server/features/featureUtils";
+import { provideCodeLenses } from "../server/features/codeLensProvider";
+import { parsePropertiesFile, ProjectIndex } from "../server/projectIndex";
+
+import { createFixture } from "./testFixture";
+
+test("navigates from a Thymeleaf model property to its Java declaration", async () => {
+  const fixture = await createFixture();
+  try {
+    const document = TextDocument.create(fixture.templateUri, "html", 1, fixture.template);
+    const offset = fixture.template.indexOf("displayName");
+    const definition = provideDefinition(document, document.positionAt(offset + 2), fixture.index);
+
+    assert.ok(definition);
+    assert.equal(definition.uri, pathToFileURL(fixture.modelPath).toString());
+    assert.equal(definition.range.start.line, 2);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("navigates and hovers the exact member under the cursor in nested Java expressions", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-nested-navigation-"));
+  const java = path.join(root, "src", "main", "java", "demo");
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const modelPath = path.join(java, "User.java");
+  const templatePath = path.join(templates, "home.html");
+  const model = `package demo;
+class User {
+  Address address;
+  Page<Post> page;
+}
+class Address {
+  String city;
+}
+class Post {}
+interface Slice<T> {
+  boolean isLast();
+}
+interface Page<T> extends Slice<T> {}
+`;
+  const controller = `package demo;
+@Controller class HomeController {
+  @GetMapping("/")
+  String home(Model model) {
+    model.addAttribute("user", new User());
+    return "home";
+  }
+}
+`;
+  const template = `<span th:text="\${user.address.city}"></span>
+<span th:text="\${user.page.isLast()}"></span>`;
+
+  try {
+    await Promise.all([
+      mkdir(java, { recursive: true }),
+      mkdir(templates, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(modelPath, model),
+      writeFile(path.join(java, "HomeController.java"), controller),
+      writeFile(templatePath, template)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const document = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, template);
+
+    const addressOffset = template.indexOf("address");
+    const addressDefinition = provideDefinition(
+      document,
+      document.positionAt(addressOffset + 2),
+      index
+    );
+    assert.ok(addressDefinition);
+    assert.equal(addressDefinition.uri, pathToFileURL(modelPath).toString());
+    assert.equal(addressDefinition.range.start.line, 2);
+
+    const addressHover = provideHover(document, document.positionAt(addressOffset + 2), index);
+    assert.ok(addressHover);
+    assert.match(addressHover.contents.value, /\*\*address\*\*: `Address`/);
+    const addressTypeDefinition = provideTypeDefinition(
+      document,
+      document.positionAt(addressOffset + 2),
+      index
+    );
+    assert.ok(addressTypeDefinition);
+    assert.equal(addressTypeDefinition.range.start.line, 5);
+
+    const pageOffset = template.indexOf("page.isLast");
+    const pageTypeDefinition = provideTypeDefinition(
+      document,
+      document.positionAt(pageOffset + 1),
+      index
+    );
+    assert.ok(pageTypeDefinition);
+    assert.equal(pageTypeDefinition.range.start.line, 12);
+
+    const modelOffset = template.indexOf("user") + 1;
+    const modelTypeDefinition = provideTypeDefinition(
+      document,
+      document.positionAt(modelOffset),
+      index
+    );
+    assert.ok(modelTypeDefinition);
+    assert.equal(modelTypeDefinition.range.start.line, 1);
+
+    const methodOffset = template.indexOf("isLast");
+    const methodDefinition = provideDefinition(
+      document,
+      document.positionAt(methodOffset + 2),
+      index
+    );
+    assert.ok(methodDefinition);
+    assert.equal(methodDefinition.uri, pathToFileURL(modelPath).toString());
+    assert.equal(methodDefinition.range.start.line, 10);
+
+    const methodHover = provideHover(document, document.positionAt(methodOffset + 2), index);
+    assert.ok(methodHover);
+    assert.match(methodHover.contents.value, /\*\*isLast\(\)\*\*: `boolean`/);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("parses escaped keys, whitespace separators, unicode and continued property values", () => {
+  const properties = [
+    "welcome.title=Hello\\ World",
+    "escaped\\:key : value",
+    "spaced key value",
+    "unicode=\\u0048ello",
+    "continued=first\\",
+    "    second",
+    "welcome.title=Overridden"
+  ].join("\n");
+
+  assert.deepEqual(
+    parsePropertiesFile(properties, "file:///messages.properties").map(({ key, value }) => [key, value]),
+    [
+      ["welcome.title", "Overridden"],
+      ["escaped:key", "value"],
+      ["spaced", "key value"],
+      ["unicode", "Hello"],
+      ["continued", "firstsecond"]
+    ]
+  );
+});
+
+test("keeps same-named templates from multiple workspace roots without choosing arbitrarily", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-multi-root-"));
+  const roots = ["first", "second"].map((name) => path.join(root, name));
+
+  try {
+    await Promise.all(roots.map(async (workspaceRoot, index) => {
+      const packageName = index === 0 ? "firstapp" : "secondapp";
+      const templates = path.join(workspaceRoot, "src", "main", "resources", "templates");
+      const java = path.join(workspaceRoot, "src", "main", "java", packageName);
+      const templatePath = path.join(templates, "home.html");
+      await Promise.all([
+        mkdir(templates, { recursive: true }),
+        mkdir(java, { recursive: true })
+      ]);
+      await Promise.all([
+        writeFile(
+          templatePath,
+          `<tr th:each="u : \${users}"><span th:text="\${u.${index === 0 ? "firstName" : "lastName"}}"></span></tr>`
+        ),
+        writeFile(
+          path.join(java, "User.java"),
+          `package ${packageName}; class User { String ${index === 0 ? "firstName" : "lastName"}; }`
+        ),
+        writeFile(
+          path.join(java, "HomeController.java"),
+          `package ${packageName};
+@Controller class HomeController {
+  @GetMapping("/home")
+  String home(Model model) {
+    model.addAttribute("users", List.of(new User()));
+    return "home";
+  }
+}`
+        )
+      ]);
+    }));
+
+    const index = new ProjectIndex();
+    await index.refresh(roots.map((workspaceRoot) => pathToFileURL(workspaceRoot).toString()));
+
+    assert.equal(index.templates.length, 2);
+    assert.equal(index.findTemplate("home"), undefined);
+    assert.equal(index.findClass("User"), undefined);
+    assert.equal(index.findClass("firstapp.User")?.name, "User");
+    assert.equal(index.findClass("secondapp.User")?.name, "User");
+    for (const [rootIndex, workspaceRoot] of roots.entries()) {
+      const packageName = rootIndex === 0 ? "firstapp" : "secondapp";
+      const templateUri = pathToFileURL(path.join(
+        workspaceRoot,
+        "src",
+        "main",
+        "resources",
+        "templates",
+        "home.html"
+      )).toString();
+      assert.equal(
+        index.modelAttributesForTemplate("home", templateUri).get("users"),
+        "List<" + packageName + ".User>"
+      );
+      const template = `<tr th:each="u : \${users}"><span th:text="\${u."></span></tr>`;
+      const document = TextDocument.create(templateUri, "html", 1, template);
+      const completions = provideCompletions(
+        document,
+        document.positionAt(template.indexOf("u.") + 2),
+        index
+      );
+      assert.ok(completions.some(({ label }) =>
+        label === (rootIndex === 0 ? "firstName" : "lastName")
+      ));
+      assert.ok(!completions.some(({ label }) =>
+        label === (rootIndex === 0 ? "lastName" : "firstName")
+      ));
+      const propertyText = `<tr th:each="u : \${users}"><span th:text="\${u.${rootIndex === 0 ? "firstName" : "lastName"}}"></span></tr>`;
+      const propertyDocument = TextDocument.create(templateUri, "html", 1, propertyText);
+      const propertyOffset = propertyText.indexOf(rootIndex === 0 ? "firstName" : "lastName");
+      const propertyDefinition = provideDefinition(
+        propertyDocument,
+        propertyDocument.positionAt(propertyOffset + 2),
+        index
+      );
+      assert.ok(propertyDefinition);
+      assert.equal(
+        propertyDefinition.uri,
+        pathToFileURL(path.join(
+          workspaceRoot,
+          "src",
+          "main",
+          "java",
+          packageName,
+          "User.java"
+        )).toString()
+      );
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("offers Thymeleaf attribute completion after a space and replaces partial prefixes", async () => {
+  const fixture = await createFixture();
+  try {
+    for (const [text, prefix, expected] of [
+      ["<div ", "", "th:text"],
+      ["<div th:t", "th:t", "th:text"],
+      ["<div\n  th:t", "th:t", "th:text"],
+      ["<div data-th-t", "data-th-t", "data-th-text"]
+    ] as const) {
+      const document = TextDocument.create(fixture.templateUri, "html", 1, text);
+      const completions = provideCompletions(
+        document,
+        document.positionAt(text.length),
+        fixture.index
+      );
+      const completion = completions.find(({ label }) => label === expected);
+      assert.ok(completion);
+      assert.deepEqual(completion.textEdit && "range" in completion.textEdit
+        ? document.getText(completion.textEdit.range)
+        : undefined, prefix);
+    }
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("supports data-th attributes in diagnostics and model completion", async () => {
+  const fixture = await createFixture();
+  try {
+    const text = `<span data-th-text="\${user.displayName}"></span><span data-th-tex="value"></span>`;
+    const document = TextDocument.create(fixture.templateUri, "html", 1, text);
+    const completionOffset = text.indexOf("displayName") + "display".length;
+    const completions = provideCompletions(
+      document,
+      document.positionAt(completionOffset),
+      fixture.index
+    );
+    assert.ok(completions.some(({ label }) => label === "displayName"));
+
+    const diagnostics = validateDocument(document, fixture.index, DEFAULT_SETTINGS);
+    assert.ok(diagnostics.some(({ code, message }) =>
+      code === "unknown-attribute" &&
+      message.includes("'data-th-tex'") &&
+      message.includes("'data-th-text'")
+    ));
+    assert.ok(diagnostics.every(({ code }) => code !== "unknown-model-property"));
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("navigates between controller routes, views, and template links", async () => {
+  const fixture = await createFixture();
+  try {
+    const templateDocument = TextDocument.create(fixture.templateUri, "html", 1, fixture.template);
+    const routeOffset = fixture.template.indexOf("/users");
+    const routeDefinition = provideDefinition(
+      templateDocument,
+      templateDocument.positionAt(routeOffset + 2),
+      fixture.index
+    );
+    assert.ok(routeDefinition);
+    assert.equal(routeDefinition.uri, pathToFileURL(fixture.controllerPath).toString());
+
+    const nestedModelOffset = fixture.template.indexOf("user.id");
+    const nestedModelDefinition = provideDefinition(
+      templateDocument,
+      templateDocument.positionAt(nestedModelOffset + 5),
+      fixture.index
+    );
+    assert.ok(nestedModelDefinition);
+    assert.equal(nestedModelDefinition.uri, pathToFileURL(fixture.modelPath).toString());
+
+    const controllerDocument = TextDocument.create(
+      pathToFileURL(fixture.controllerPath).toString(),
+      "java",
+      1,
+      fixture.controller
+    );
+    const viewOffset = fixture.controller.indexOf("users/list");
+    const viewDefinition = provideDefinition(
+      controllerDocument,
+      controllerDocument.positionAt(viewOffset + 2),
+      fixture.index
+    );
+    assert.ok(viewDefinition);
+    assert.equal(viewDefinition.uri, fixture.templateUri);
+    assert.ok("originSelectionRange" in viewDefinition);
+    assert.deepEqual(viewDefinition.originSelectionRange, {
+      start: controllerDocument.positionAt(viewOffset),
+      end: controllerDocument.positionAt(viewOffset + "users/list".length)
+    });
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("completes Spring redirect and forward prefixes with indexed controller routes", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-view-prefix-completion-"));
+  const javaRoot = path.join(root, "src", "main", "java", "demo");
+  const controller = `package demo;
+@Controller class NavigationController {
+  @GetMapping("/categories")
+  String categories() { return "redirect:/cat"; }
+  @GetMapping("/users")
+  String users() { return "forward:"; }
+  String partialPrefix() { return "red"; }
+}`;
+
+  try {
+    await mkdir(javaRoot, { recursive: true });
+    const controllerPath = path.join(javaRoot, "NavigationController.java");
+    await writeFile(controllerPath, controller);
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const document = TextDocument.create(
+      pathToFileURL(controllerPath).toString(),
+      "java",
+      1,
+      controller
+    );
+
+    const redirectOffset = controller.indexOf("redirect:/cat") + "redirect:/cat".length;
+    const redirectCompletions = provideCompletions(
+      document,
+      document.positionAt(redirectOffset),
+      index
+    );
+    const redirect = redirectCompletions.find(({ label }) => label === "redirect:/categories");
+    assert.ok(redirect);
+    assert.ok(redirect.textEdit && "range" in redirect.textEdit);
+    assert.equal(document.getText(redirect.textEdit.range), "/cat");
+    assert.equal(redirect.textEdit.newText, "/categories");
+
+    const forwardOffset = controller.indexOf('return "forward:') + 'return "forward:'.length;
+    const forwardCompletions = provideCompletions(
+      document,
+      document.positionAt(forwardOffset),
+      index
+    );
+    assert.ok(forwardCompletions.some(({ label }) => label === "forward:/categories"));
+    assert.ok(forwardCompletions.some(({ label }) => label === "forward:/users"));
+
+    const partialOffset = controller.indexOf('"red') + '"red'.length;
+    const prefixCompletions = provideCompletions(
+      document,
+      document.positionAt(partialOffset),
+      index
+    );
+    const redirectPrefix = prefixCompletions.find(({ label }) => label === "redirect:");
+    assert.ok(redirectPrefix);
+    assert.ok(redirectPrefix.textEdit && "range" in redirectPrefix.textEdit);
+    assert.equal(document.getText(redirectPrefix.textEdit.range), "red");
+    assert.equal(redirectPrefix.textEdit.newText, "redirect:");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("completes routes declared in Spring Security configuration", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-security-route-completion-"));
+  const java = path.join(root, "src", "main", "java", "demo");
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const templatePath = path.join(templates, "login.html");
+
+  try {
+    await Promise.all([mkdir(java, { recursive: true }), mkdir(templates, { recursive: true })]);
+    await Promise.all([
+      writeFile(path.join(java, "SecurityConfig.java"), `package demo;
+@Configuration class SecurityConfig {
+  @Bean SecurityFilterChain filterChain(HttpSecurity http) {
+    http.formLogin(form -> form.loginPage("/login").loginProcessingUrl("/authenticate"));
+    http.logout(logout -> logout.logoutUrl("/logout"));
+    return http.build();
+  }
+}`),
+      writeFile(templatePath, `<form th:action="@{/auth"></form>`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    assert.ok(index.hasRoute("/authenticate"));
+
+    const template = `<form th:action="@{/auth`;
+    const templateDocument = TextDocument.create(
+      pathToFileURL(templatePath).toString(),
+      "html",
+      1,
+      template
+    );
+    const templateCompletions = provideCompletions(
+      templateDocument,
+      templateDocument.positionAt(template.length),
+      index
+    );
+    assert.ok(templateCompletions.some(({ label, detail }) =>
+      label === "/authenticate" && detail === "Spring Security route"
+    ));
+
+    const javaContent = `class Navigation {
+  String login() { return "redirect:/log"; }
+}`;
+    const javaDocument = TextDocument.create(
+      pathToFileURL(path.join(java, "Navigation.java")).toString(),
+      "java",
+      1,
+      javaContent
+    );
+    const javaCompletions = provideCompletions(
+      javaDocument,
+      javaDocument.positionAt(javaContent.indexOf("redirect:/log") + "redirect:/log".length),
+      index
+    );
+    assert.ok(javaCompletions.some(({ label, detail }) =>
+      label === "redirect:/logout" && detail === "Spring Security route"
+    ));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("does not choose an arbitrary model type when multiple handlers share a view", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-ambiguous-model-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const java = path.join(root, "src", "main", "java", "demo");
+  const templatePath = path.join(templates, "shared.html");
+  const controllerAPath = path.join(java, "FirstController.java");
+  const controllerBPath = path.join(java, "SecondController.java");
+
+  try {
+    await Promise.all([
+      mkdir(templates, { recursive: true }),
+      mkdir(java, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(templatePath, `<span th:text="\${item.firstName}"></span>`),
+      writeFile(controllerAPath, `package demo;
+@Controller class FirstController {
+  @GetMapping("/first")
+  String first(Model model) {
+    model.addAttribute("item", new FirstItem());
+    return "shared";
+  }
+}`),
+      writeFile(controllerBPath, `package demo;
+@Controller class SecondController {
+  @GetMapping("/second")
+  String second(Model model) {
+    model.addAttribute("item", new SecondItem());
+    return "shared";
+  }
+}`),
+      writeFile(path.join(java, "FirstItem.java"), `package demo; class FirstItem { String firstName; }`),
+      writeFile(path.join(java, "SecondItem.java"), `package demo; class SecondItem { String secondName; }`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const templateUri = pathToFileURL(templatePath).toString();
+    const attributes = index.modelAttributesForTemplate("shared");
+    const definitions = index.modelAttributeDefinitionsForTemplate("shared");
+
+    assert.equal(attributes.has("item"), false);
+    assert.equal(definitions.has("item"), false);
+
+    const document = TextDocument.create(templateUri, "html", 1, `<span th:text="\${item.}"></span>`);
+    const completions = provideCompletions(document, document.positionAt(document.getText().indexOf("item.") + 5), index);
+    assert.deepEqual(completions.filter(({ label }) => ["firstName", "secondName"].includes(label)), []);
+
+    const controllerLenses = provideCodeLenses(document, index);
+    const linkedControllers = controllerLenses.find(({ command }) =>
+      command?.command === "thymeleaf.openController"
+    )?.command?.arguments?.[0];
+    assert.ok(Array.isArray(linkedControllers));
+    assert.deepEqual(
+      linkedControllers.map(({ label }: { readonly label: string }) => label).sort(),
+      ["FirstController.first()", "SecondController.second()"]
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("highlights declarations and references of Thymeleaf-local variables", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-local-highlights-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const templatePath = path.join(templates, "locals.html");
+  const template = `<ul th:each="item : \${users}">
+  <li th:text="\${item.name}"></li>
+  <li th:classappend="\${item.active ? 'item' : 'inactive'}"></li>
+  <span>item</span>
+</ul>
+<section th:with="label='active'" th:title="\${label}"></section>
+<div th:fragment="row(value)" th:text="\${value}"></div>`;
+
+  try {
+    await mkdir(templates, { recursive: true });
+    await writeFile(templatePath, template);
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const document = TextDocument.create(
+      pathToFileURL(templatePath).toString(),
+      "html",
+      1,
+      template
+    );
+
+    const loopHighlights = provideDocumentHighlights(
+      document,
+      document.positionAt(template.indexOf("item :") + 1),
+      index
+    );
+    assert.deepEqual(
+      loopHighlights.map(({ range }) => document.getText(range)),
+      ["item", "item", "item"]
+    );
+    assert.deepEqual(
+      loopHighlights.map(({ range }) => document.offsetAt(range.start)),
+      [
+        template.indexOf("item :"),
+        template.indexOf("item.name"),
+        template.indexOf("item.active")
+      ]
+    );
+
+    const labelHighlights = provideDocumentHighlights(
+      document,
+      document.positionAt(template.indexOf("label='") + 1),
+      index
+    );
+    assert.deepEqual(
+      labelHighlights.map(({ range }) => document.getText(range)),
+      ["label", "label"]
+    );
+
+    const fragmentHighlights = provideDocumentHighlights(
+      document,
+      document.positionAt(template.indexOf("value)") + 1),
+      index
+    );
+    assert.deepEqual(
+      fragmentHighlights.map(({ range }) => document.getText(range)),
+      ["value", "value"]
+    );
+
+    const plainTextHighlights = provideDocumentHighlights(
+      document,
+      document.positionAt(template.indexOf("<span>item") + "<span>".length + 1),
+      index
+    );
+    assert.deepEqual(plainTextHighlights, []);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("completes fragment paths and fragment names from the indexed template", async () => {
+  const fixture = await createFixture();
+  try {
+    const pathText = `<div th:replace="~{frag"></div>`;
+    const pathDocument = TextDocument.create(fixture.templateUri, "html", 1, pathText);
+    const pathCompletions = provideCompletions(
+      pathDocument,
+      pathDocument.positionAt(pathText.indexOf("frag") + "frag".length),
+      fixture.index
+    );
+    assert.ok(pathCompletions.some(({ label }) => label === "fragments/header"));
+
+    const fragmentText = `<div th:replace="~{fragments/header :: na"></div>`;
+    const fragmentDocument = TextDocument.create(
+      fixture.templateUri,
+      "html",
+      1,
+      fragmentText
+    );
+    const fragmentCompletions = provideCompletions(
+      fragmentDocument,
+      fragmentDocument.positionAt(fragmentText.indexOf("na") + 2),
+      fixture.index
+    );
+    assert.ok(fragmentCompletions.some(({ label }) => label === "nav"));
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("updates open template fragments without replacing the indexed disk version", async () => {
+  const fixture = await createFixture();
+  try {
+    const editedTemplate = `<div th:fragment="editedPanel"></div>`;
+    assert.equal(
+      fixture.index.updateOpenTemplate(fixture.templateUri, editedTemplate),
+      true
+    );
+    assert.equal(fixture.index.findTemplateByUri(fixture.templateUri)?.content, editedTemplate);
+    assert.ok(fixture.index.findTemplateByUri(fixture.templateUri)?.fragments.some(
+      ({ name }) => name === "editedPanel"
+    ));
+
+    fixture.index.closeOpenTemplate(fixture.templateUri);
+    assert.equal(
+      fixture.index.findTemplateByUri(fixture.templateUri)?.content,
+      fixture.template
+    );
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("renames a resolved Java model property across exact Thymeleaf member ranges", async () => {
+  const fixture = await createFixture();
+  try {
+    const secondTemplatePath = path.join(
+      fixture.root,
+      "src",
+      "main",
+      "resources",
+      "templates",
+      "users",
+      "detail.html"
+    );
+    const secondTemplate = `<!--/*@thymesVar id="user" type="demo.UserForm"*/-->
+<span th:text="\${user.displayName}"></span>`;
+    await writeFile(secondTemplatePath, secondTemplate);
+    await fixture.index.refresh([pathToFileURL(fixture.root).toString()]);
+
+    const document = TextDocument.create(fixture.templateUri, "html", 1, fixture.template);
+    const propertyOffset = fixture.template.indexOf("displayName") + 3;
+    const renameInfo = prepareThymeleafRename(
+      document,
+      document.positionAt(propertyOffset),
+      fixture.index
+    );
+    assert.ok(renameInfo);
+    assert.equal(renameInfo.placeholder, "displayName");
+    assert.equal(
+      document.getText(renameInfo.range),
+      "displayName"
+    );
+    assert.equal(renameInfo.javaUri, pathToFileURL(fixture.modelPath).toString());
+
+    const edits = provideThymeleafRenameEdits(
+      renameInfo.javaUri,
+      renameInfo.javaPosition,
+      "displayLabel",
+      fixture.index
+    );
+    assert.equal(edits.length, 2);
+    assert.ok(edits.every(({ newText }) => newText === "displayLabel"));
+    assert.ok(edits.every(({ uri, range }) => {
+      const content = uri === fixture.templateUri ? fixture.template : secondTemplate;
+      return TextDocument.create(uri, "html", 1, content).getText(range) === "displayName";
+    }));
+    assert.ok(edits.some(({ uri }) => uri === fixture.templateUri));
+    assert.ok(edits.some(({ uri }) => uri === pathToFileURL(secondTemplatePath).toString()));
+
+    const modelSource = await readFile(fixture.modelPath, "utf8");
+    const javaDocument = TextDocument.create(
+      pathToFileURL(fixture.modelPath).toString(),
+      "java",
+      1,
+      modelSource
+    );
+    const declarationOffset = modelSource.indexOf("displayName");
+    const javaRenameInfo = prepareThymeleafRename(
+      javaDocument,
+      javaDocument.positionAt(declarationOffset + 2),
+      fixture.index
+    );
+    assert.ok(javaRenameInfo);
+    assert.equal(javaRenameInfo.placeholder, "displayName");
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("renames Java methods and their Thymeleaf invocations when the target is source-defined", async () => {
+  const fixture = await createFixture();
+  try {
+    const originalModel = await readFile(fixture.modelPath, "utf8");
+    const modelSource = originalModel.replace(
+      /\}\s*$/,
+      "  public String formatName() { return displayName; }\n}"
+    );
+    await writeFile(fixture.modelPath, modelSource);
+    const templatePath = path.join(
+      fixture.root,
+      "src",
+      "main",
+      "resources",
+      "templates",
+      "users",
+      "format.html"
+    );
+    const template = `<!--/*@thymesVar id="user" type="demo.UserForm"*/-->
+<span th:text="\${user.formatName()}"></span>`;
+    await writeFile(templatePath, template);
+    await fixture.index.refresh([pathToFileURL(fixture.root).toString()]);
+
+    const document = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, template);
+    const methodOffset = template.indexOf("formatName");
+    const renameInfo = prepareThymeleafRename(
+      document,
+      document.positionAt(methodOffset + 2),
+      fixture.index
+    );
+    assert.ok(renameInfo);
+    assert.equal(renameInfo.placeholder, "formatName");
+
+    const edits = provideThymeleafRenameEdits(
+      renameInfo.javaUri,
+      renameInfo.javaPosition,
+      "displayLabel",
+      fixture.index
+    );
+    assert.equal(edits.length, 1);
+    assert.equal(edits[0]?.uri, pathToFileURL(templatePath).toString());
+    assert.equal(document.getText(edits[0]?.range), "formatName");
+
+    const javaDocument = TextDocument.create(
+      pathToFileURL(fixture.modelPath).toString(),
+      "java",
+      1,
+      modelSource
+    );
+    const declarationOffset = modelSource.lastIndexOf("formatName");
+    const javaRenameInfo = prepareThymeleafRename(
+      javaDocument,
+      javaDocument.positionAt(declarationOffset + 2),
+      fixture.index
+    );
+    assert.ok(javaRenameInfo);
+    assert.equal(javaRenameInfo.placeholder, "formatName");
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("uses compiler-resolved classpath symbols for Thymeleaf model completion", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-compiler-types-"));
+  const templateRoot = path.join(root, "src", "main", "resources", "templates");
+  const javaRoot = path.join(root, "src", "main", "java", "demo");
+  const templatePath = path.join(templateRoot, "remote.html");
+  const controllerPath = path.join(javaRoot, "RemoteController.java");
+  const template = `<span th:text="\${remote.}"></span>
+<span th:each="item: \${remoteRows}" th:text="\${item.}"></span>`;
+  try {
+    await Promise.all([
+      mkdir(templateRoot, { recursive: true }),
+      mkdir(javaRoot, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(templatePath, template),
+      writeFile(controllerPath, `package demo;
+@Controller class RemoteController {
+  private RemoteRepository remoteRepository;
+  @GetMapping
+  String index(Model model) {
+    model.addAttribute("remote", new RemoteDto());
+    model.addAttribute("remoteRows", remoteRepository.findAll());
+    return "remote";
+  }
+}`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    assert.ok(index.unresolvedJavaTypeReferences.some(({ typeName }) => typeName === "RemoteDto"));
+    assert.ok(index.unresolvedJavaTypeReferences.some(({ typeName }) => typeName === "RemoteRepository"));
+    index.addCompilerJavaTypes([{
+      alias: "RemoteDto",
+      name: "RemoteDto",
+      uri: "jdt://contents/dependency.jar/demo/RemoteDto.class",
+      position: { line: 0, character: 10 },
+      properties: [{
+        name: "displayName",
+        typeName: "String",
+        position: { line: 3, character: 15 }
+      }],
+      methods: [{
+        name: "getAlias",
+        returnType: "String",
+        position: { line: 4, character: 15 }
+      }]
+    }, {
+      alias: "RemotePage",
+      name: "RemotePage",
+      uri: "jdt://contents/dependency.jar/demo/RemotePage.class",
+      position: { line: 0, character: 10 },
+      typeParameters: ["T"],
+      properties: [],
+      methods: [{
+        name: "getContent",
+        returnType: "List<T>",
+        position: { line: 5, character: 15 }
+      }]
+    }, {
+      alias: "RemoteRepository",
+      name: "RemoteRepository",
+      uri: "jdt://contents/dependency.jar/demo/RemoteRepository.class",
+      position: { line: 0, character: 10 },
+      properties: [],
+      methods: [],
+      superTypeNames: ["RemoteJpaRepository<RemoteDto, UUID>"]
+    }, {
+      alias: "RemoteJpaRepository",
+      name: "RemoteJpaRepository",
+      uri: "jdt://contents/dependency.jar/demo/RemoteJpaRepository.class",
+      position: { line: 0, character: 10 },
+      typeParameters: ["T", "ID"],
+      properties: [],
+      methods: [{
+        name: "findAll",
+        returnType: "List<S>",
+        parameterCount: 1
+      }],
+      superTypeNames: ["RemoteCrudRepository<T, ID>"]
+    }, {
+      alias: "RemoteCrudRepository",
+      name: "RemoteCrudRepository",
+      uri: "jdt://contents/dependency.jar/demo/RemoteCrudRepository.class",
+      position: { line: 0, character: 10 },
+      typeParameters: ["T", "ID"],
+      properties: [],
+      methods: [{
+        name: "findAll",
+        returnType: "List<T>",
+        parameterCount: 0
+      }]
+    }]);
+
+    assert.equal(
+      index.findProperty("RemotePage<RemoteDto>", "content")?.typeName,
+      "List<RemoteDto>"
+    );
+    assert.equal(index.modelAttributesForTemplate("remote").get("remoteRows"), "List<RemoteDto>");
+    const document = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, template);
+    const completions = provideCompletions(
+      document,
+      document.positionAt(template.indexOf("remote.") + "remote.".length),
+      index
+    );
+    assert.ok(completions.some(({ label }) => label === "displayName"));
+    assert.ok(completions.some(({ label }) => label === "alias"));
+    const collectionCompletions = provideCompletions(
+      document,
+      document.positionAt(template.indexOf("item.") + "item.".length),
+      index
+    );
+    assert.ok(collectionCompletions.some(({ label }) => label === "displayName"));
+    index.clearCompilerJavaTypes();
+    assert.equal(index.modelAttributesForTemplate("remote").has("remoteRows"), false);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("uses Java-inferred var types for generic repository model attributes", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-var-inference-"));
+  const templateRoot = path.join(root, "src", "main", "resources", "templates");
+  const javaRoot = path.join(root, "src", "main", "java", "demo");
+  const templatePath = path.join(templateRoot, "categories.html");
+  const template = `<ul th:each="category : \${categories.content}">
+  <li th:text="\${category.id}"></li>
+</ul>
+<a th:disabled="\${categories.hasNext()}"></a>`;
+
+  try {
+    await Promise.all([
+      mkdir(templateRoot, { recursive: true }),
+      mkdir(javaRoot, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(templatePath, template),
+      writeFile(path.join(javaRoot, "CategoryController.java"), `package demo;
+@Controller class CategoryController {
+  private CategoryRepository categoryRepository;
+  String list(Model model, Pageable pagination) {
+    Page<Category> explicit = categoryRepository.findAll(pagination);
+    var inferred = categoryRepository.findAll(pagination);
+    model.addAttribute("explicit", explicit);
+    model.addAttribute("categories", inferred);
+    return "categories";
+  }
+}`),
+      writeFile(path.join(javaRoot, "CategoryRepository.java"), `package demo;
+interface CategoryRepository extends PagingRepository<Category> {}
+interface PagingRepository<T> {
+  <S extends T> Page<S> findAll(Pageable pageable);
+}
+class Page<T> { java.util.List<T> content; }
+class Category { Long id; }`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const handler = index.controllerHandlers.find(({ name }) => name === "list");
+    const templateUri = pathToFileURL(templatePath).toString();
+    const document = TextDocument.create(templateUri, "html", 1, template);
+    const initialDiagnostics = validateDocument(document, index, DEFAULT_SETTINGS);
+
+    assert.equal(handler?.modelAttributes.get("explicit"), "Page<Category>");
+    assert.equal(handler?.modelAttributes.get("categories"), "Page<S>");
+    assert.ok(initialDiagnostics.some(({ message }) => message.includes("model type 'S'")));
+
+    const [reference] = index.javaVariableReferences.filter(({ name }) => name === "inferred");
+    assert.ok(reference);
+    index.addInferredJavaVariableTypes([{ ...reference, typeName: "Page<Category>" }]);
+
+    const resolvedHandler = index.controllerHandlers.find(({ name }) => name === "list");
+    assert.equal(resolvedHandler?.modelAttributes.get("categories"), "Page<Category>");
+    assert.equal(
+      index.modelAttributesForTemplate("categories", templateUri).get("categories"),
+      resolvedHandler?.modelAttributes.get("explicit")
+    );
+    assert.deepEqual(
+      validateDocument(document, index, DEFAULT_SETTINGS)
+        .filter(({ code }) => code === "unknown-model-property"),
+      []
+    );
+
+    const sliceUri = "jdt://contents/spring-data/Slice.class";
+    index.addCompilerJavaTypes([{
+      alias: "Page",
+      name: "Page",
+      uri: "jdt://contents/spring-data/Page.class",
+      position: { line: 0, character: 10 },
+      typeParameters: ["T"],
+      superTypeNames: ["Slice<T>"],
+      properties: [],
+      methods: []
+    }, {
+      alias: "Slice",
+      name: "Slice",
+      uri: sliceUri,
+      position: { line: 0, character: 10 },
+      typeParameters: ["T"],
+      properties: [],
+      methods: [{
+        name: "hasNext",
+        returnType: "boolean",
+        position: { line: 12, character: 15 },
+        parameterCount: 0
+      }]
+    }]);
+
+    const hasNextOffset = template.indexOf("hasNext");
+    const hasNextDefinition = provideDefinition(
+      document,
+      document.positionAt(hasNextOffset + 2),
+      index
+    );
+    assert.ok(hasNextDefinition);
+    assert.equal(hasNextDefinition.uri, sliceUri);
+    assert.equal(hasNextDefinition.range.start.line, 12);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("completes model properties for var values from Java time factory methods", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-time-model-"));
+  const templateRoot = path.join(root, "src", "main", "resources", "templates");
+  const javaRoot = path.join(root, "src", "main", "java", "demo");
+  const templatePath = path.join(templateRoot, "time.html");
+  const controllerPath = path.join(javaRoot, "TimeController.java");
+  const template = `<time th:text="\${instant.}"></time>
+<time th:text="\${localDateTime.}"></time>
+<span th:text="\${str.}"></span>
+<span th:each="item: \${strings}" th:text="\${item.}"></span>`;
+  try {
+    await Promise.all([
+      mkdir(templateRoot, { recursive: true }),
+      mkdir(javaRoot, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(templatePath, template),
+      writeFile(controllerPath, `package demo;
+import java.time.Instant;
+import java.time.LocalDateTime;
+@Controller class TimeController {
+  @GetMapping("/time")
+  String time(Model model) {
+    var now = Instant.now();
+    var now2 = LocalDateTime.now();
+    var str = "azeazeazeza";
+    var strings = List.of("one", "two");
+    model.addAttribute("instant", now);
+    model.addAttribute("localDateTime", now2);
+    model.addAttribute("str", str);
+    model.addAttribute("strings", strings);
+    return "time";
+  }
+}`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    assert.ok(index.unresolvedJavaTypeReferences.some(({ typeName }) => typeName === "Instant"));
+    assert.ok(index.unresolvedJavaTypeReferences.some(({ typeName }) => typeName === "LocalDateTime"));
+
+    index.addCompilerJavaTypes([{
+      alias: "Instant",
+      name: "Instant",
+      uri: "jdt://contents/jdk/java/time/Instant.class",
+      position: { line: 0, character: 0 },
+      properties: [],
+      methods: [
+        { name: "now", returnType: "Instant", parameterCount: 0 },
+        { name: "getEpochSecond", returnType: "long", parameterCount: 0, position: { line: 1, character: 0 } }
+      ]
+    }, {
+      alias: "LocalDateTime",
+      name: "LocalDateTime",
+      uri: "jdt://contents/jdk/java/time/LocalDateTime.class",
+      position: { line: 0, character: 0 },
+      properties: [],
+      methods: [
+        { name: "now", returnType: "LocalDateTime", parameterCount: 0 },
+        { name: "getDayOfMonth", returnType: "int", parameterCount: 0, position: { line: 1, character: 0 } }
+      ]
+    }]);
+
+    assert.equal(index.modelAttributesForTemplate("time").get("instant"), "Instant");
+    assert.equal(index.modelAttributesForTemplate("time").get("localDateTime"), "LocalDateTime");
+    assert.equal(index.modelAttributesForTemplate("time").get("str"), "java.lang.String");
+    assert.equal(index.modelAttributesForTemplate("time").get("strings"), "List<java.lang.String>");
+    const document = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, template);
+    const instantCompletions = provideCompletions(
+      document,
+      document.positionAt(template.indexOf("instant.") + "instant.".length),
+      index
+    );
+    const dateTimeCompletions = provideCompletions(
+      document,
+      document.positionAt(template.indexOf("localDateTime.") + "localDateTime.".length),
+      index
+    );
+    const stringCompletions = provideCompletions(
+      document,
+      document.positionAt(template.indexOf("str.") + "str.".length),
+      index
+    );
+    const listItemCompletions = provideCompletions(
+      document,
+      document.positionAt(template.indexOf("item.") + "item.".length),
+      index
+    );
+    assert.ok(instantCompletions.some(({ label }) => label === "epochSecond"));
+    assert.ok(dateTimeCompletions.some(({ label }) => label === "dayOfMonth"));
+    assert.ok(stringCompletions.some(({ label }) => label === "length()"));
+    assert.ok(listItemCompletions.some(({ label }) => label === "length()"));
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("navigates to inherited dependency methods and completes no-argument methods", async () => {
+  const fixture = await createFixture();
+  try {
+    fixture.index.addCompilerJavaTypes([
+      {
+        alias: "Page",
+        name: "Page",
+        uri: "jdt://contents/spring-data/Page.class",
+        position: { line: 0, character: 20 },
+        typeParameters: ["T"],
+        superTypeNames: ["Slice<T>"],
+        properties: [],
+        methods: []
+      },
+      {
+        alias: "Slice",
+        name: "Slice",
+        uri: "jdt://contents/spring-data/Slice.class",
+        position: { line: 0, character: 21 },
+        typeParameters: ["T"],
+        properties: [],
+        methods: [{
+          name: "isLast",
+          returnType: "boolean",
+          parameterCount: 0,
+          position: { line: 18, character: 13 }
+        }]
+      }
+    ]);
+
+    const template = `<span th:text="\${ps.isLast()}"></span>`;
+    const document = TextDocument.create(fixture.templateUri, "html", 1, template);
+    const methodOffset = template.indexOf("isLast");
+    const definition = provideDefinition(
+      document,
+      document.positionAt(methodOffset + 2),
+      fixture.index
+    );
+    assert.ok(definition);
+    assert.equal(definition.uri, "jdt://contents/spring-data/Slice.class");
+    assert.deepEqual(definition.range.start, { line: 18, character: 13 });
+
+    const completionTemplate = `<span th:text="\${ps.}"></span>`;
+    const completionDocument = TextDocument.create(
+      fixture.templateUri,
+      "html",
+      1,
+      completionTemplate
+    );
+    const completions = provideCompletions(
+      completionDocument,
+      completionDocument.positionAt(completionTemplate.indexOf("ps.") + 3),
+      fixture.index
+    );
+    assert.ok(completions.some(({ label }) => label === "isLast()"));
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("navigates to JDK methods resolved from Java model properties", async () => {
+  const fixture = await createFixture();
+  try {
+    fixture.index.addCompilerJavaTypes([{
+      alias: "String",
+      name: "String",
+      uri: "jdt://contents/java.base/java/lang/String.class",
+      position: { line: 0, character: 13 },
+      properties: [],
+      methods: [{
+        name: "toUpperCase",
+        returnType: "String",
+        parameterCount: 0,
+        position: { line: 504, character: 18 }
+      }]
+    }]);
+
+    const template = `<span th:text="\${user.displayName.toUpperCase()}"></span>`;
+    const document = TextDocument.create(fixture.templateUri, "html", 1, template);
+    const methodOffset = template.indexOf("toUpperCase");
+    const definition = provideDefinition(
+      document,
+      document.positionAt(methodOffset + 3),
+      fixture.index
+    );
+    assert.ok(definition);
+    assert.equal(definition.uri, "jdt://contents/java.base/java/lang/String.class");
+    assert.deepEqual(definition.range.start, { line: 504, character: 18 });
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("finds template references from a Java model property", async () => {
+  const fixture = await createFixture();
+  try {
+    const modelSource = await readFile(fixture.modelPath, "utf8");
+    const modelDocument = TextDocument.create(
+      pathToFileURL(fixture.modelPath).toString(),
+      "java",
+      1,
+      modelSource
+    );
+    const propertyOffset = modelSource.indexOf("displayName");
+    const references = provideReferences(
+      modelDocument,
+      modelDocument.positionAt(propertyOffset + 2),
+      fixture.index
+    );
+
+    assert.equal(references.length, 1);
+    assert.equal(references[0].uri, fixture.templateUri);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("completes and navigates collection loop variables back to their Java model", async () => {
+  const fixture = await createFixture();
+  try {
+    fixture.index.addCompilerJavaTypes([{
+      alias: "Post",
+      name: "Post",
+      uri: pathToFileURL(fixture.postPath).toString(),
+      position: { line: 1, character: 6 },
+      properties: [],
+      methods: []
+    }]);
+    const document = TextDocument.create(fixture.templateUri, "html", 1, fixture.template);
+    const propertyOffset = fixture.template.indexOf("${p.");
+    const completions = provideCompletions(
+      document,
+      document.positionAt(propertyOffset + "${p.".length),
+      fixture.index
+    );
+    assert.deepEqual(
+      completions.map(({ label }) => label).sort(),
+      ["createdAt", "excerpt", "id", "status", "title", "updatedAt"]
+    );
+
+    const pagePropertyOffset = fixture.template.indexOf("${ps.isF") + "${ps.".length;
+    const pageCompletions = provideCompletions(
+      document,
+      document.positionAt(pagePropertyOffset),
+      fixture.index
+    );
+    assert.ok(pageCompletions.some(({ label }) => label === "isFirst()"));
+    assert.ok(
+      validateDocument(document, fixture.index, DEFAULT_SETTINGS)
+        .every(({ code }) => code !== "unknown-model-property")
+    );
+
+    const idOffset = fixture.template.indexOf("${p.id}") + "${p.".length;
+    const definition = provideDefinition(
+      document,
+      document.positionAt(idOffset),
+      fixture.index
+    );
+    assert.ok(definition);
+    assert.equal(definition.uri, pathToFileURL(fixture.postPath).toString());
+    assert.equal(definition.range.start.line, 2);
+
+    const prefixOffset = fixture.template.indexOf("${p.id}") + "${p.i".length;
+    const prefixCompletions = provideCompletions(
+      document,
+      document.positionAt(prefixOffset),
+      fixture.index
+    );
+    assert.ok(prefixCompletions.some(({ label }) => label === "id"));
+
+    const modelNameOffset = fixture.template.indexOf("${ps}") + 2;
+    const modelAttributeDefinition = provideDefinition(
+      document,
+      document.positionAt(modelNameOffset),
+      fixture.index
+    );
+    assert.ok(modelAttributeDefinition);
+    assert.equal(modelAttributeDefinition.uri, pathToFileURL(fixture.controllerPath).toString());
+
+    const controllerDocument = TextDocument.create(
+      pathToFileURL(fixture.controllerPath).toString(),
+      "java",
+      1,
+      fixture.controller
+    );
+    const attributeNameOffset = fixture.controller.indexOf('"ps"') + 1;
+    const attributeDefinition = provideDefinition(
+      controllerDocument,
+      controllerDocument.positionAt(attributeNameOffset),
+      fixture.index
+    );
+    assert.ok(attributeDefinition);
+    assert.equal(attributeDefinition.uri, pathToFileURL(fixture.postPath).toString());
+
+    const modelAttributeReferences = provideReferences(
+      controllerDocument,
+      controllerDocument.positionAt(attributeNameOffset),
+      fixture.index
+    );
+    assert.ok(modelAttributeReferences.some(({ uri }) => uri === fixture.templateUri));
+
+    const postSource = await readFile(fixture.postPath, "utf8");
+    const postDocument = TextDocument.create(
+      pathToFileURL(fixture.postPath).toString(),
+      "java",
+      1,
+      postSource
+    );
+    const idDeclarationOffset = postSource.indexOf("id;");
+    const idReferences = provideReferences(
+      postDocument,
+      postDocument.positionAt(idDeclarationOffset),
+      fixture.index
+    );
+    assert.ok(idReferences.some(({ uri, range }) =>
+      uri === fixture.templateUri &&
+      fixture.template.slice(
+        document.offsetAt(range.start),
+        document.offsetAt(range.end)
+      ).includes("p.id")
+    ));
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("completes no-argument methods for a loop variable typed by @thymesVar", async () => {
+  const fixture = await createFixture();
+  const javaPath = path.join(fixture.root, "src", "main", "java", "demo", "Player.java");
+  const template = `<!-- @thymesVar id="pss" type="java.util.List<Player>" -->
+<ul th:each="player : \${pss}">
+  <li th:text="\${player.}"></li>
+</ul>`;
+
+  try {
+    await writeFile(javaPath, `package demo;
+public class Player {
+  private java.util.UUID id;
+  private Integer atk;
+  public int size() { return 1 + 1; }
+}`);
+    await fixture.index.refresh([pathToFileURL(fixture.root).toString()]);
+    fixture.index.updateOpenTemplate(fixture.templateUri, template);
+    const document = TextDocument.create(fixture.templateUri, "html", 1, template);
+    const completionOffset = template.indexOf("player.") + "player.".length;
+    const completions = provideCompletions(
+      document,
+      document.positionAt(completionOffset),
+      fixture.index
+    );
+    const labels = completions.map(({ label }) => label);
+    assert.ok(labels.includes("size()"));
+    assert.equal(completions[0]?.label, [...labels].sort((left, right) => left.localeCompare(right))[0]);
+    assert.equal(completions[0]?.preselect, true);
+    assert.ok(completions.some(({ label, kind }) => label === "size()" && kind === 2));
+    assert.ok(completions.some(({ label, kind }) => label === "atk" && kind === 10));
+  } finally {
+    fixture.index.closeOpenTemplate(fixture.templateUri);
+    await fixture.dispose();
+  }
+});
+
+test("resolves th:each variables in earlier attributes on the same HTML element", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-loop-attribute-order-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const java = path.join(root, "src", "main", "java", "demo");
+  const templatePath = path.join(templates, "options.html");
+  const template = `<select>
+  <option th:selected="\${s.id == filter}" th:value="\${s.id}" th:text="\${s.name}" th:each="s : \${status}"></option>
+</select>`;
+
+  try {
+    await Promise.all([
+      mkdir(templates, { recursive: true }),
+      mkdir(java, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(templatePath, template),
+      writeFile(path.join(java, "Status.java"), `package demo;
+class Status {
+  private UUID id;
+  private String name;
+}`),
+      writeFile(path.join(java, "StatusController.java"), `package demo;
+@Controller class StatusController {
+  @GetMapping("/options")
+  String options(UUID filter, Model model) {
+    List<Status> statuses = null;
+    model.addAttribute("status", statuses);
+    return "options";
+  }
+}`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+    const document = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, template);
+    const completionTemplate = template.replace("s.id", "s.");
+    const completionDocument = TextDocument.create(
+      pathToFileURL(templatePath).toString(),
+      "html",
+      1,
+      completionTemplate
+    );
+    const completionOffset = completionTemplate.indexOf("s.") + "s.".length;
+    assert.deepEqual(
+      findEnclosingLoopVariables(
+        completionTemplate,
+        completionOffset,
+        index.modelAttributesForTemplate("options"),
+        index
+      ).map(({ name, typeName }) => ({ name, typeName })),
+      [
+        { name: "s", typeName: "Status" },
+        { name: "sStat", typeName: "org.thymeleaf.spring6.context.IterStatus" }
+      ]
+    );
+    const completions = provideCompletions(
+      completionDocument,
+      completionDocument.positionAt(completionOffset),
+      index
+    );
+    assert.ok(completions.some(({ label }) => label === "id"));
+    assert.ok(completions.some(({ label }) => label === "name"));
+
+    const diagnostics = validateDocument(document, index, DEFAULT_SETTINGS);
+    assert.deepEqual(
+      diagnostics.filter(({ code }) => code === "unknown-model-property"),
+      []
+    );
+
+    const definitions = provideDefinition(
+      document,
+      document.positionAt(template.indexOf("s.name") + 2),
+      index
+    );
+    assert.ok(definitions);
+    assert.equal(definitions.uri, pathToFileURL(path.join(java, "Status.java")).toString());
+    assert.equal(definitions.range.start.line, 3);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("completes and validates th:each implicit iterStat properties (index, first, last, count)", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-iterstat-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const java = path.join(root, "src", "main", "java", "demo");
+  const templatePath = path.join(templates, "list.html");
+
+  // Template uses implicit userStat (no explicit stat var declared)
+  const template = `<ul>
+  <li th:each="user : \${users}" th:text="\${userStat.index + ' ' + userStat.count + ' ' + userStat.first + ' ' + userStat.last}"></li>
+</ul>`;
+
+  try {
+    await Promise.all([
+      mkdir(templates, { recursive: true }),
+      mkdir(java, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(templatePath, template),
+      writeFile(path.join(java, "User.java"), `package demo;\nclass User { private String name; }`),
+      writeFile(path.join(java, "UserController.java"), `package demo;
+@Controller class UserController {
+  @GetMapping("/list")
+  String list(Model model) {
+    List<User> users = null;
+    model.addAttribute("users", users);
+    return "list";
+  }
+}`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const document = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, template);
+
+    // Validate: no unknown-model-property on userStat.index, .count, .first, .last
+    const diagnostics = validateDocument(document, index, DEFAULT_SETTINGS);
+    const modelErrors = diagnostics.filter(({ code }) => code === "unknown-model-property");
+    assert.deepEqual(modelErrors, []);
+
+    // Completions: typing "userStat." should suggest index, count, size, first, last, even, odd
+    const completionText = template.replace("userStat.index", "userStat.");
+    const completionOffset = completionText.indexOf("userStat.") + "userStat.".length;
+    const completionDoc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, completionText);
+    const completions = provideCompletions(completionDoc, completionDoc.positionAt(completionOffset), index);
+    const completionLabels = completions.map(({ label }) => label);
+    for (const prop of ["index", "count", "size", "first", "last", "even", "odd"]) {
+      assert.ok(completionLabels.includes(prop), `Expected completion '${prop}' in iterStat completions`);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("validates #fields execution object without false unknown-model-property errors", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-fields-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const java = path.join(root, "src", "main", "java", "demo");
+  const templatePath = path.join(templates, "form.html");
+
+  const template = `<form th:object="\${user}">
+  <input type="text" th:field="*{name}" />
+  <span th:if="\${#fields.hasErrors('name')}" th:errors="*{name}"></span>
+  <span th:text="\${#fields.errors('name')}"></span>
+  <span th:if="\${#fields.hasErrors()}"></span>
+</form>`;
+
+  try {
+    await Promise.all([
+      mkdir(templates, { recursive: true }),
+      mkdir(java, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(templatePath, template),
+      writeFile(path.join(java, "User.java"), `package demo;\nclass User { private String name; }`),
+      writeFile(path.join(java, "FormController.java"), `package demo;
+@Controller class FormController {
+  @GetMapping("/form")
+  String form(Model model) {
+    model.addAttribute("user", new User());
+    return "form";
+  }
+}`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    const document = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, template);
+    const diagnostics = validateDocument(document, index, DEFAULT_SETTINGS);
+
+    // No unknown-model-property errors from #fields usage
+    const modelErrors = diagnostics.filter(({ code }) => code === "unknown-model-property");
+    assert.deepEqual(modelErrors, [], `Unexpected model errors: ${JSON.stringify(modelErrors)}`);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("indexes ModelAndView view name and addObject model attributes from Spring controller", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "thymeleaf-modelandview-"));
+  const templates = path.join(root, "src", "main", "resources", "templates");
+  const java = path.join(root, "src", "main", "java", "demo");
+  const templatePath = path.join(templates, "profile.html");
+
+  try {
+    await Promise.all([
+      mkdir(templates, { recursive: true }),
+      mkdir(java, { recursive: true })
+    ]);
+    await Promise.all([
+      writeFile(templatePath, `<div th:text="\${username}"></div>`),
+      writeFile(path.join(java, "Account.java"), `package demo;\nclass Account { private String username; private int age; }`),
+      writeFile(path.join(java, "ProfileController.java"), `package demo;
+@Controller class ProfileController {
+  @GetMapping("/profile")
+  ModelAndView profile() {
+    ModelAndView mav = new ModelAndView("profile");
+    mav.addObject("account", new Account());
+    mav.addObject("username", "Alice");
+    return mav;
+  }
+
+  @GetMapping("/profile2")
+  ModelAndView profile2() {
+    ModelAndView mav = new ModelAndView();
+    mav.setViewName("profile");
+    mav.addObject("account", new Account());
+    return mav;
+  }
+}`)
+    ]);
+
+    const index = new ProjectIndex();
+    await index.refresh([pathToFileURL(root).toString()]);
+
+    // Both handlers should resolve to the "profile" template
+    const handlers = index.getHandlersForTemplate("profile");
+    assert.ok(handlers.length >= 1, "Expected at least one handler for 'profile' template");
+
+    // Model attributes indexed from ModelAndView
+    const modelAttrs = index.modelAttributesForTemplate("profile");
+    const attrMap = new Map(modelAttrs);
+    assert.ok(attrMap.has("account"), "Expected 'account' model attribute from addObject");
+    assert.ok(attrMap.has("username"), "Expected 'username' model attribute from addObject");
+
+    // Template completions should include Account properties
+    const template = `<div th:text="\${account.}"></div>`;
+    const completionOffset = template.indexOf("account.") + "account.".length;
+    const doc = TextDocument.create(pathToFileURL(templatePath).toString(), "html", 1, template);
+    const completions = provideCompletions(doc, doc.positionAt(completionOffset), index);
+    assert.ok(
+      completions.some(({ label }) => label === "username"),
+      "Expected 'username' property completion from Account class"
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("prioritizes Thymeleaf suggestions for manual completion in HTML tags", async () => {
+  const fixture = await createFixture();
+  try {
+    const text = `<form >`;
+    const document = TextDocument.create(fixture.templateUri, "html", 1, text);
+    const completions = provideCompletions(
+      document,
+      document.positionAt(text.indexOf(">")),
+      fixture.index
+    );
+
+    assert.ok(completions.length > 0);
+    assert.equal(completions[0].preselect, true);
+    assert.ok(completions.every(({ sortText }) => sortText?.startsWith("0000_")));
+    assert.ok(completions.some(({ label }) => label === "th:href"));
+    assert.ok(completions.filter(({ preselect }) => preselect).length === 1);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("colors model properties and methods using their inferred Java model types", async () => {
+  const fixture = await createFixture();
+  try {
+    const text = `<span th:text="\${user.displayName}"></span>
+<span th:text="\${ps.isFirst()}"></span>
+<tr th:each="p: \${ps}"><td th:text="\${p.excerpt}"></td><td th:text="\${p.notAProperty}"></td></tr>`;
+    const document = TextDocument.create(fixture.templateUri, "html", 1, text);
+    const semanticTokens = provideSemanticTokens(document, fixture.index);
+    const decoded: { text: string; type: string }[] = [];
+    let line = 0;
+    let character = 0;
+    for (let i = 0; i < semanticTokens.data.length; i += 5) {
+      const deltaLine = semanticTokens.data[i];
+      const deltaStart = semanticTokens.data[i + 1];
+      line += deltaLine;
+      character = deltaLine === 0 ? character + deltaStart : deltaStart;
+      const offset = document.offsetAt({ line, character });
+      const length = semanticTokens.data[i + 2];
+      decoded.push({
+        text: text.slice(offset, offset + length),
+        type: SEMANTIC_TOKEN_TYPES[semanticTokens.data[i + 3]]
+      });
+    }
+
+    assert.ok(decoded.some(({ text: token, type }) => token === "displayName" && type === "property"));
+    assert.ok(decoded.some(({ text: token, type }) => token === "isFirst" && type === "method"));
+    assert.ok(decoded.some(({ text: token, type }) => token === "excerpt" && type === "property"));
+    assert.ok(!decoded.some(({ text: token, type }) => token === "notAProperty" && type === "property"));
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("indexes nested controller records added to the model for template tooling", async () => {
+  const fixture = await createFixture();
+  try {
+    const text = `<span th:text="\${foo.bar}"></span><span th:text="\${foo.missing}"></span>
+<span th:text="\${foo.bar.toUpperCase().isB}"></span><span th:text="\${foo.bar.missing}"></span>`;
+    const document = TextDocument.create(fixture.templateUri, "html", 1, text);
+    const completionOffset = text.indexOf("foo.") + "foo.".length;
+    const completions = provideCompletions(
+      document,
+      document.positionAt(completionOffset),
+      fixture.index
+    );
+    assert.deepEqual(
+      completions.map(({ label }) => label).sort(),
+      ["bar", "total"]
+    );
+    const chainedCompletionOffset = text.indexOf("isB}") + "isB".length;
+    const chainedCompletions = provideCompletions(
+      document,
+      document.positionAt(chainedCompletionOffset),
+      fixture.index
+    );
+    assert.ok(chainedCompletions.some(({ label }) => label === "isBlank()"));
+
+    const diagnostics = validateDocument(document, fixture.index, DEFAULT_SETTINGS);
+    assert.ok(diagnostics.some(({ code, message }) =>
+      code === "unknown-model-property" && message.includes("'missing'")
+    ));
+    assert.ok(diagnostics.some(({ code, message }) =>
+      code === "unknown-model-property" && message.includes("'missing'") &&
+      message.includes("model type 'String'")
+    ));
+
+    const definitionOffset = text.indexOf("${foo.bar}") + "${".length + 1;
+    const definition = provideDefinition(
+      document,
+      document.positionAt(definitionOffset),
+      fixture.index
+    );
+    assert.ok(definition);
+    assert.equal(definition.uri, pathToFileURL(fixture.controllerPath).toString());
+    const addAttributeOffset = fixture.controller.indexOf('model.addAttribute("foo"');
+    const expectedPosition = TextDocument.create(
+      definition.uri,
+      "java",
+      1,
+      fixture.controller
+    ).positionAt(addAttributeOffset + 'model.addAttribute("'.length);
+    assert.deepEqual(definition.range.start, expectedPosition);
+
+    const propertyOffset = text.indexOf("foo.bar") + "foo.".length;
+    const propertyDefinition = provideDefinition(
+      document,
+      document.positionAt(propertyOffset),
+      fixture.index
+    );
+    assert.ok(propertyDefinition);
+    assert.equal(propertyDefinition.uri, pathToFileURL(fixture.controllerPath).toString());
+    const recordPosition = TextDocument.create(
+      propertyDefinition.uri,
+      "java",
+      1,
+      fixture.controller
+    ).positionAt(fixture.controller.indexOf("bar"));
+    assert.deepEqual(propertyDefinition.range.start, recordPosition);
+  } finally {
+    await fixture.dispose();
+  }
+});
+
+test("matches Windows document URIs with VS Code drive-letter encoding", async () => {
+  if (process.platform !== "win32") return;
+
+  const fixture = await createFixture();
+  try {
+    const vscodeUri = fixture.templateUri.replace(
+      /^file:\/\/\/([A-Z]):/i,
+      (_match, drive: string) => `file:///${drive.toLowerCase()}%3A`
+    );
+    const unsavedTemplate = fixture.template.replace("TITLE", "UNSAVED");
+    const index = new ProjectIndex();
+    await index.refresh(
+      [pathToFileURL(fixture.root).toString()],
+      ["src/main/resources/templates"],
+      new Map([[vscodeUri, unsavedTemplate]])
+    );
+
+    assert.equal(index.findTemplateByUri(vscodeUri)?.content, unsavedTemplate);
+    const document = TextDocument.create(vscodeUri, "html", 1, unsavedTemplate);
+    const propertyOffset = unsavedTemplate.indexOf("${p.");
+    const completions = provideCompletions(
+      document,
+      document.positionAt(propertyOffset + "${p.".length),
+      index
+    );
+    assert.ok(completions.some(({ label }) => label === "title"));
+  } finally {
+    await fixture.dispose();
+  }
+});
+
